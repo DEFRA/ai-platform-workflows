@@ -1,3 +1,5 @@
+import { join } from 'node:path'
+
 import {
   changedPaths,
   configDir,
@@ -13,7 +15,12 @@ import {
   writeEnvironmentsConfig,
   writeSummary
 } from './github.js'
-import { environmentName, OutcomeError, pinPath } from './gitops.js'
+import {
+  createSettingsReader,
+  environmentName,
+  OutcomeError,
+  pinPath
+} from './gitops.js'
 import { verifyRulesets } from './rulesets.js'
 
 const STATES = new Set(['platform', 'tenants'])
@@ -85,7 +92,17 @@ async function platformApplied(app, owner, environment) {
   })
 }
 
-async function legFor({ github, app, context, core, state, entry, forced }) {
+async function legFor({
+  github,
+  app,
+  context,
+  core,
+  state,
+  entry,
+  forced,
+  readSettings,
+  dir
+}) {
   const { owner, repo } = context.repo
   const name = entry.name
   const pin =
@@ -123,26 +140,53 @@ async function legFor({ github, app, context, core, state, entry, forced }) {
     return null
   }
 
+  // The environment's parameters, at what its platform pin names: each leg has
+  // its own folder, because each pin names its own settings. The registry
+  // entry the leg runs on is the one written there.
+  const read = await readSettings({
+    schemaVersion: pin.schemaVersion ?? 1,
+    settings: pin.settings ?? null
+  })
+  const registry = await writeEnvironmentsConfig(app, {
+    owner,
+    environments: [name],
+    dir: join(dir, name),
+    ...read
+  })
+  const configured = registry.environments.find((e) => e.name === name)
+
+  if (!configured) {
+    throw new OutcomeError(
+      'failed',
+      `${name} is not in the registry at ${read.ref}`
+    )
+  }
+
   return {
     environment: name,
-    runner: runnerFor(entry),
-    entra_enabled: entry.entra.enabled,
+    runner: runnerFor(configured),
+    entra_enabled: configured.entra.enabled,
     team_registrations:
-      entry.entra.enabled && entry.entra.teamRegistrations !== false,
+      configured.entra.enabled && configured.entra.teamRegistrations !== false,
     release: pin.release,
-    sha: pin.sha
+    sha: pin.sha,
+    settings: read.ref
   }
 }
 
 /**
  * resolve-apply: which environments this run applies, as the apply matrix,
- * with their parameters copied to `AIP_CONFIG` for the apply jobs. A run whose
+ * with each one's parameters copied to `AIP_CONFIG/{environment}` for its
+ * apply job, read at the settings its platform pin names (a schema 2 pin) or
+ * at the one commit main of ai-platform-environments is at (a schema 1 pin);
+ * the leg's `settings` is that commit. A run whose
  * commit is no longer the head of main applies nothing (R1); the run for the
  * head does. A dispatch applies the environment it names; a push applies
  * every environment whose folder changed since its last successful apply,
  * so a superseded run's changes are never lost; `all` (reconcile-all)
  * applies every environment from main, as a dispatch does for one. Tenants
- * apply only once the platform apply covers the environment's pin (R5).
+ * apply only once the platform apply covers the environment's pin (R5), and
+ * at that pin's settings.
  *
  * Inputs: AIP_STATE, AIP_ENVIRONMENT (dispatch only), AIP_ALL (`true` for
  * every environment; not with AIP_ENVIRONMENT), AIP_CONFIG.
@@ -179,6 +223,7 @@ async function resolveApply({ github, app, context, core, env }) {
     path: 'registry.json',
     ref: 'main'
   })
+  const readSettings = createSettingsReader(app, owner)
   const matrix = []
 
   for (const name of requested
@@ -197,20 +242,14 @@ async function resolveApply({ github, app, context, core, env }) {
       core,
       state,
       entry,
-      forced: Boolean(requested) || all
+      forced: Boolean(requested) || all,
+      readSettings,
+      dir: configDir(env)
     })
 
     if (leg) {
       matrix.push(leg)
     }
-  }
-
-  if (matrix.length > 0) {
-    await writeEnvironmentsConfig(app, {
-      owner,
-      environments: matrix.map((leg) => leg.environment),
-      dir: configDir(env)
-    })
   }
 
   await writeSummary(

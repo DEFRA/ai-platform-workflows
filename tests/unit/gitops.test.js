@@ -1,21 +1,36 @@
 import nock from 'nock'
 
 import {
+  createSettingsReader,
   environmentName,
   kindOf,
   OutcomeError,
   pinnedRelease
 } from '../../src/gitops.js'
 import { fileContent, gitRef } from '../fixtures/github-api.js'
-import { INFRA_SHA, pin } from '../fixtures/gitops-documents.js'
+import {
+  INFRA_SHA,
+  pin,
+  pinSchema2,
+  SETTINGS_SHA
+} from '../fixtures/gitops-documents.js'
 import { API, createContext, createOctokit, OWNER } from '../helpers/github.js'
 
 const DEPLOYMENTS = `/repos/${OWNER}/ai-platform-deployments`
+const ENVIRONMENTS = `/repos/${OWNER}/ai-platform-environments`
 const INFRA = `/repos/${OWNER}/ai-platform-infra`
 const PIN = 'environments%2Finfradev%2Fplatform.json'
+const MAIN = '9'.repeat(40)
 
 function tagResolves(sha = INFRA_SHA) {
   nock(API).get(`${INFRA}/git/ref/tags%2Fv0.4.0`).reply(200, gitRef(sha))
+}
+
+const AT_SCHEMA_1 = {
+  release: 'v0.4.0',
+  sha: INFRA_SHA,
+  schemaVersion: 1,
+  settings: null
 }
 
 describe('environmentName', () => {
@@ -63,7 +78,7 @@ describe('pinnedRelease', () => {
         kind: 'tenants',
         environment: 'infradev'
       })
-    ).resolves.toEqual({ release: 'v0.4.0', sha: INFRA_SHA })
+    ).resolves.toEqual(AT_SCHEMA_1)
   })
 
   test('reads a pin change at the pin it replaces', async () => {
@@ -83,7 +98,7 @@ describe('pinnedRelease', () => {
         ref: 'base-sha',
         fallback: pin({ release: 'v0.5.0' })
       })
-    ).resolves.toEqual({ release: 'v0.4.0', sha: INFRA_SHA })
+    ).resolves.toEqual(AT_SCHEMA_1)
   })
 
   test("reads an environment's first pin at its own release", async () => {
@@ -100,7 +115,66 @@ describe('pinnedRelease', () => {
         ref: 'base-sha',
         fallback: pin()
       })
-    ).resolves.toEqual({ release: 'v0.4.0', sha: INFRA_SHA })
+    ).resolves.toEqual(AT_SCHEMA_1)
+  })
+
+  test('names the settings of a schema 2 pin', async () => {
+    nock(API)
+      .get(`${DEPLOYMENTS}/contents/${PIN}`)
+      .query({ ref: 'main' })
+      .reply(200, fileContent(pinSchema2()))
+    tagResolves()
+
+    await expect(
+      pinnedRelease({
+        github: createOctokit(),
+        app: createOctokit('app'),
+        context: createContext(),
+        kind: 'tenants',
+        environment: 'infradev'
+      })
+    ).resolves.toEqual({
+      release: 'v0.4.0',
+      sha: INFRA_SHA,
+      schemaVersion: 2,
+      settings: SETTINGS_SHA
+    })
+  })
+
+  test('names the settings of the pin being written, when it is the first', async () => {
+    nock(API).get(`${DEPLOYMENTS}/contents/${PIN}`).query(true).reply(404)
+    tagResolves()
+
+    await expect(
+      pinnedRelease({
+        github: createOctokit(),
+        app: createOctokit('app'),
+        context: createContext({ repo: 'ai-platform-deployments' }),
+        kind: 'pins',
+        environment: 'infradev',
+        ref: 'main',
+        fallback: pinSchema2()
+      })
+    ).resolves.toMatchObject({ schemaVersion: 2, settings: SETTINGS_SHA })
+  })
+
+  test('treats a pin with no schemaVersion as schema 1, with no settings', async () => {
+    const { schemaVersion, ...legacy } = pin()
+    nock(API)
+      .get(`${DEPLOYMENTS}/contents/${PIN}`)
+      .query(true)
+      .reply(200, fileContent(legacy))
+    tagResolves()
+
+    await expect(
+      pinnedRelease({
+        github: createOctokit(),
+        app: createOctokit('app'),
+        context: createContext(),
+        kind: 'tenants',
+        environment: 'infradev'
+      })
+    ).resolves.toMatchObject({ schemaVersion: 1, settings: null })
   })
 
   test('refuses an environment with no pin yet', async () => {
@@ -118,5 +192,51 @@ describe('pinnedRelease', () => {
       outcome: 'checks-failed',
       message: 'infradev has no platform pin yet'
     })
+  })
+})
+
+describe('createSettingsReader', () => {
+  function headOfEnvironments() {
+    return nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/heads%2Fmain`)
+      .reply(200, gitRef(MAIN))
+  }
+
+  test('reads a schema 2 pin at its settings, composing the registry, and asks GitHub nothing', async () => {
+    const read = createSettingsReader(createOctokit('app'), OWNER)
+
+    await expect(
+      read({ schemaVersion: 2, settings: SETTINGS_SHA })
+    ).resolves.toEqual({ ref: SETTINGS_SHA, compose: true })
+    expect(nock.pendingMocks()).toEqual([])
+  })
+
+  test('reads a schema 1 pin at the one commit main of ai-platform-environments is at', async () => {
+    const asked = headOfEnvironments()
+    const read = createSettingsReader(createOctokit('app'), OWNER)
+
+    await expect(read({ schemaVersion: 1, settings: null })).resolves.toEqual({
+      ref: MAIN,
+      compose: false
+    })
+    expect(asked.isDone()).toBe(true)
+  })
+
+  test('resolves main once for every schema 1 pin it reads, so they all read the same commit', async () => {
+    headOfEnvironments()
+    const read = createSettingsReader(createOctokit('app'), OWNER)
+
+    const first = await read({ schemaVersion: 1, settings: null })
+    const second = await read({ schemaVersion: 1, settings: null })
+
+    expect(second).toEqual(first)
+    expect(nock.pendingMocks()).toEqual([])
+  })
+
+  test('does not resolve main for a reader that only meets schema 2 pins', async () => {
+    const read = createSettingsReader(createOctokit('app'), OWNER)
+
+    await read({ schemaVersion: 2, settings: SETTINGS_SHA })
+    await read({ schemaVersion: 2, settings: SETTINGS_SHA })
   })
 })

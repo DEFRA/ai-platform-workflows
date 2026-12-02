@@ -10,8 +10,15 @@ import {
   submit,
   TIMERS
 } from '../../src/submit.js'
-import { fileContent, gitRef } from '../fixtures/github-api.js'
-import { INFRA_SHA, pin } from '../fixtures/gitops-documents.js'
+import { comparison, fileContent, gitRef } from '../fixtures/github-api.js'
+import {
+  INFRA_SHA,
+  pin,
+  pinSchema2,
+  registry,
+  registryEntry,
+  SETTINGS_SHA
+} from '../fixtures/gitops-documents.js'
 import {
   API,
   commandInput,
@@ -33,6 +40,8 @@ const DOCUMENT = `{\n  "revision": 2,\n  "updatedBy": "${PERSON}"\n}\n`
 const BLOB = 'f'.repeat(40)
 const NEW_HEAD = 'a1'.repeat(20)
 const NEW_COMMIT = 'c0'.repeat(20)
+// Where main of ai-platform-environments is, which a schema 1 pin is read at.
+const ENV_MAIN = '9'.repeat(40)
 // The workflow's own App dispatched the run, for the Portal API.
 const BY_APP = {
   payload: {
@@ -67,7 +76,13 @@ function submission(env = {}) {
   }
 }
 
+// Schema 1 pins read the parameters at the one commit main of
+// ai-platform-environments is at, resolved once.
 function environmentsRepo() {
+  nock(API)
+    .get(`${ENVIRONMENTS}/git/ref/heads%2Fmain`)
+    .reply(200, gitRef(ENV_MAIN))
+
   for (const path of [
     'registry.json',
     'global.tfvars.json',
@@ -75,9 +90,52 @@ function environmentsRepo() {
   ]) {
     nock(API)
       .get(`${ENVIRONMENTS}/contents/${path}`)
-      .query({ ref: 'main' })
-      .reply(200, fileContent('{}\n'))
+      .query({ ref: ENV_MAIN })
+      .reply(200, fileContent(path === 'registry.json' ? registry() : '{}\n'))
   }
+}
+
+// Schema 2 pins read at the commit they name, with the registry composed from
+// main (read once more).
+function environmentsAt(settings, { registryAtCommit = registry() } = {}) {
+  nock(API)
+    .get(`${ENVIRONMENTS}/contents/registry.json`)
+    .query({ ref: 'main' })
+    .reply(200, fileContent(registry()))
+  nock(API)
+    .get(`${ENVIRONMENTS}/contents/registry.json`)
+    .query({ ref: settings })
+    .reply(200, fileContent(registryAtCommit))
+
+  for (const path of [
+    'global.tfvars.json',
+    'environments%2Finfradev%2Fplatform.tfvars.json'
+  ]) {
+    nock(API)
+      .get(`${ENVIRONMENTS}/contents/${path}`)
+      .query({ ref: settings })
+      .reply(200, fileContent(`{"at":"${settings}"}\n`))
+  }
+}
+
+// GET compare of a settings commit with main, and the pin schema of a release.
+function settingsCompare(status, settings = SETTINGS_SHA) {
+  return nock(API)
+    .get(`${ENVIRONMENTS}/compare/${settings}...main`)
+    .query(true)
+    .reply(status === 404 ? 404 : 200, comparison({ status }))
+}
+
+function releaseSchema(rule, release = 'v0.4.0') {
+  return nock(API)
+    .get(`${INFRA}/contents/schemas%2Fpin.schema.json`)
+    .query({ ref: release })
+    .reply(
+      rule === null ? 404 : 200,
+      rule === null
+        ? { message: 'Not Found' }
+        : fileContent({ properties: { schemaVersion: rule } })
+    )
 }
 
 function tagResolves() {
@@ -323,6 +381,240 @@ describe('prepareSubmit', () => {
         )
       )
     ).resolves.toMatchObject({ kind: 'pins', release: 'v0.4.0' })
+  })
+
+  describe('a schema 2 pin', () => {
+    const FIRST = { AIP_EXPECTED_BASE: '0' }
+    const byApp = (document = pinSchema2(), env = {}) =>
+      commandInput(
+        {
+          env: submission({
+            AIP_PATH: PIN_PATH,
+            AIP_DOCUMENT: JSON.stringify(document),
+            AIP_REQUESTED_BY: 'app:ai-platform-orchestrator',
+            ...FIRST,
+            ...env
+          })
+        },
+        { repo: 'ai-platform-deployments', ...BY_APP }
+      )
+    const refusal = (code, message) =>
+      expect.objectContaining({ outcome: code, message })
+
+    function firstPin() {
+      history([], DEPLOYMENTS, PIN_PATH)
+      nock(API)
+        .get(`${DEPLOYMENTS}/contents/environments%2Finfradev%2Fplatform.json`)
+        .query({ ref: 'main' })
+        .reply(404)
+      tagResolves()
+    }
+
+    test.each(['ahead', 'identical'])(
+      'is accepted when its settings are on main (main is %s the commit)',
+      async (status) => {
+        firstPin()
+        settingsCompare(status)
+        releaseSchema({ enum: [1, 2] })
+        environmentsAt(SETTINGS_SHA)
+
+        await expect(prepareSubmit(byApp())).resolves.toMatchObject({
+          kind: 'pins',
+          release: 'v0.4.0'
+        })
+      }
+    )
+
+    test('is validated at the settings the pin in force names, so a change to them is checked as the environment runs', async () => {
+      const OTHER = '7'.repeat(40)
+      history([], DEPLOYMENTS, PIN_PATH)
+      tagResolves()
+      // The environment runs at schema 2 settings OTHER; the new pin names SETTINGS_SHA.
+      nock(API)
+        .get(`${DEPLOYMENTS}/contents/environments%2Finfradev%2Fplatform.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent(pinSchema2({ settings: OTHER })))
+      settingsCompare('ahead')
+      releaseSchema({ enum: [1, 2] })
+      environmentsAt(OTHER)
+
+      await prepareSubmit(byApp())
+
+      expect(
+        readFileSync(
+          join(process.env.RUNNER_TEMP, 'config', 'global.tfvars.json'),
+          'utf8'
+        )
+      ).toBe(`{"at":"${OTHER}"}\n`)
+    })
+
+    test('is composed: cdp and entra at the commit, the rest of the registry at main', async () => {
+      firstPin()
+      settingsCompare('ahead')
+      releaseSchema({ enum: [1, 2] })
+      environmentsAt(SETTINGS_SHA, {
+        registryAtCommit: registry([
+          registryEntry({
+            writers: ['removed[bot]'],
+            cdp: { environment: 'old' }
+          })
+        ])
+      })
+
+      await prepareSubmit(byApp())
+
+      const written = JSON.parse(
+        readFileSync(
+          join(process.env.RUNNER_TEMP, 'config', 'registry.json'),
+          'utf8'
+        )
+      )
+      expect(written.environments[0]).toMatchObject({
+        cdp: { environment: 'old' }
+      })
+      expect(written.environments[0]).not.toHaveProperty('writers')
+    })
+
+    test.each([
+      ['entra', { AIP_REQUESTED_BY: PERSON }, BY_APP, { requestedBy: PERSON }],
+      ['app', { AIP_REQUESTED_BY: 'app:ai-platform-orchestrator' }, BY_APP, {}],
+      [
+        'github',
+        { AIP_OPERATION_ID_INPUT: '', AIP_OPERATION_ID: '' },
+        BY_ENGINEER,
+        { requestedBy: 'github:583231', operationId: 'hand-4242' }
+      ]
+    ])(
+      'is held to the same refusals from a %s writer: settings off main',
+      async (_writer, env, run, document) => {
+        history([], DEPLOYMENTS, PIN_PATH)
+        settingsCompare('diverged')
+
+        await expect(
+          prepareSubmit(
+            commandInput(
+              {
+                env: submission({
+                  AIP_PATH: PIN_PATH,
+                  AIP_DOCUMENT: JSON.stringify(pinSchema2(document)),
+                  ...FIRST,
+                  ...env
+                })
+              },
+              { repo: 'ai-platform-deployments', ...run }
+            )
+          )
+        ).rejects.toEqual(
+          refusal(
+            'settings-not-on-main',
+            `settings ${SETTINGS_SHA} is not a commit on main of ai-platform-environments`
+          )
+        )
+      }
+    )
+
+    test.each([
+      ['behind main', 'behind'],
+      ['on a branch', 'diverged'],
+      ['unknown to GitHub', 404]
+    ])(
+      'refuses settings %s, before it reads the release or anything else',
+      async (_where, status) => {
+        history([], DEPLOYMENTS, PIN_PATH)
+        settingsCompare(status)
+
+        await expect(prepareSubmit(byApp())).rejects.toEqual(
+          refusal(
+            'settings-not-on-main',
+            `settings ${SETTINGS_SHA} is not a commit on main of ai-platform-environments`
+          )
+        )
+        expect(exportedVariables()).not.toHaveProperty('AIP_RELEASE')
+      }
+    )
+
+    test.each([
+      ['a release before schema 2', { const: 1 }],
+      ['a release with no pin schema', null],
+      ['a version rule it cannot read', { oneOf: [{ const: 2 }] }]
+    ])('refuses %s', async (_why, rule) => {
+      history([], DEPLOYMENTS, PIN_PATH)
+      settingsCompare('ahead')
+      releaseSchema(rule)
+
+      await expect(prepareSubmit(byApp())).rejects.toEqual(
+        refusal(
+          'release-before-settings-pin',
+          'ai-platform-infra v0.4.0 has no pin schema that accepts schema 2; choose a release that does'
+        )
+      )
+      expect(exportedVariables()).not.toHaveProperty('AIP_RELEASE')
+    })
+
+    test.each([
+      [
+        'settings that are not a lowercase commit SHA',
+        { settings: 'MAIN' },
+        'settings must be a lowercase 40-character commit SHA'
+      ],
+      [
+        'a release that is not a tag',
+        { release: 'c'.repeat(40), sha: 'c'.repeat(40) },
+        'release must be a tag vX.Y.Z at schema 2'
+      ]
+    ])(
+      'refuses %s before it asks GitHub anything',
+      async (_why, overrides, message) => {
+        history([], DEPLOYMENTS, PIN_PATH)
+
+        await expect(
+          prepareSubmit(byApp(pinSchema2(overrides)))
+        ).rejects.toMatchObject({
+          outcome: 'checks-failed',
+          message
+        })
+      }
+    )
+
+    test.each([
+      ['compare of the settings', 'compare'],
+      ['read of the release schema', 'schema']
+    ])(
+      'commits nothing and fails retryably when GitHub fails the %s',
+      async (_what, which) => {
+        history([], DEPLOYMENTS, PIN_PATH)
+        if (which === 'compare') {
+          nock(API)
+            .get(`${ENVIRONMENTS}/compare/${SETTINGS_SHA}...main`)
+            .query(true)
+            .reply(502, { message: 'Bad Gateway' })
+        } else {
+          settingsCompare('ahead')
+          nock(API)
+            .get(`${INFRA}/contents/schemas%2Fpin.schema.json`)
+            .query({ ref: 'v0.4.0' })
+            .reply(502, { message: 'Bad Gateway' })
+        }
+
+        // Not an OutcomeError: no refusal event is sent, so the operation is
+        // not ended and the reconciler dispatches it again.
+        const error = await prepareSubmit(byApp()).catch((thrown) => thrown)
+
+        expect(error).toMatchObject({ status: 502 })
+        expect(error).not.toHaveProperty('outcome')
+        expect(exportedVariables()).not.toHaveProperty('AIP_RELEASE')
+      }
+    )
+
+    test('does not ask about settings for a schema 1 pin', async () => {
+      firstPin()
+      environmentsRepo()
+
+      await expect(prepareSubmit(byApp(pin()))).resolves.toMatchObject({
+        kind: 'pins'
+      })
+      expect(nock.pendingMocks()).toEqual([])
+    })
   })
 
   test('refuses a pin document that is not JSON', async () => {

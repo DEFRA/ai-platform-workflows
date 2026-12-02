@@ -1,4 +1,4 @@
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
 import nock from 'nock'
@@ -20,9 +20,12 @@ import {
 } from '../fixtures/github-api.js'
 import {
   INFRA_SHA,
+  OTHER_SETTINGS_SHA,
   pin,
+  pinSchema2,
   registry,
-  registryEntry
+  registryEntry,
+  SETTINGS_SHA
 } from '../fixtures/gitops-documents.js'
 import {
   API,
@@ -38,34 +41,45 @@ const TENANTS = `/repos/${OWNER}/ai-platform-tenants`
 const ENVIRONMENTS = `/repos/${OWNER}/ai-platform-environments`
 const INFRA = `/repos/${OWNER}/ai-platform-infra`
 const PIN = 'environments%2Finfradev%2Fplatform.json'
+// Where main of ai-platform-environments is, which a schema 1 pin is read at.
+const ENV_MAIN = '9'.repeat(40)
 
 function headOfMain(repo, sha = SHA) {
   nock(API).get(`${repo}/git/ref/heads%2Fmain`).reply(200, gitRef(sha))
 }
 
-function environmentsRepo(entries = [registryEntry()]) {
+// The registry at main, which lists the environments of a run once; and,
+// for the schema 1 pins of the run, main resolved once and every file read at
+// that one commit, once per leg.
+function environmentsRepo(entries = [registryEntry()], legs = 1) {
   nock(API)
     .get(`${ENVIRONMENTS}/contents/registry.json`)
     .query({ ref: 'main' })
-    .times(2)
+    .reply(200, fileContent(registry(entries)))
+  headOfMain(ENVIRONMENTS, ENV_MAIN)
+  nock(API)
+    .get(`${ENVIRONMENTS}/contents/registry.json`)
+    .query({ ref: ENV_MAIN })
+    .times(legs)
     .reply(200, fileContent(registry(entries)))
   nock(API)
     .get(`${ENVIRONMENTS}/contents/global.tfvars.json`)
-    .query(true)
+    .query({ ref: ENV_MAIN })
+    .times(legs)
     .reply(200, fileContent({ location: 'uksouth' }))
   nock(API)
     .get(
       `${ENVIRONMENTS}/contents/environments%2Finfradev%2Fplatform.tfvars.json`
     )
-    .query(true)
+    .query({ ref: ENV_MAIN })
     .reply(200, fileContent({ environment: 'infradev' }))
 }
 
-function pinOnMain(repo = DEPLOYMENTS, ref = 'main') {
+function pinOnMain(repo = DEPLOYMENTS, ref = 'main', document = pin()) {
   nock(API)
     .get(`${repo}/contents/${PIN}`)
     .query({ ref })
-    .reply(200, fileContent(pin()))
+    .reply(200, fileContent(document))
   nock(API).get(`${INFRA}/git/ref/tags%2Fv0.4.0`).reply(200, gitRef(INFRA_SHA))
 }
 
@@ -103,7 +117,8 @@ const INFRADEV_LEG = {
   entra_enabled: true,
   team_registrations: true,
   release: 'v0.4.0',
-  sha: INFRA_SHA
+  sha: INFRA_SHA,
+  settings: ENV_MAIN
 }
 
 describe('runnerFor', () => {
@@ -160,6 +175,7 @@ describe('resolveApply', () => {
           join(
             process.env.RUNNER_TEMP,
             'config',
+            'infradev',
             'environments',
             'infradev',
             'platform.tfvars.json'
@@ -185,8 +201,14 @@ describe('resolveApply', () => {
           comparison({ files: ['environments/sandbox/platform.json'] })
         )
 
-      await expect(resolveApply(input())).resolves.toEqual({ matrix: [] })
+      const config = join(process.env.RUNNER_TEMP, 'config-skipped')
+
+      await expect(
+        resolveApply(input({ AIP_CONFIG: config }))
+      ).resolves.toEqual({ matrix: [] })
       expect(jobSummary()).toContain('Nothing to apply.')
+      // Nothing is copied for an environment that is not applied.
+      expect(existsSync(config)).toBe(false)
     })
 
     test('applies an environment for the first time when it has a folder', async () => {
@@ -261,7 +283,7 @@ describe('resolveApply', () => {
     test('applies every environment from main when asked for all, whatever changed (reconcile-all)', async () => {
       const sandbox = registryEntry({ name: 'sandbox' })
       headOfMain(DEPLOYMENTS)
-      environmentsRepo([registryEntry(), sandbox])
+      environmentsRepo([registryEntry(), sandbox], 2)
       pinOnMain(DEPLOYMENTS, SHA)
       nock(API)
         .get(`${INFRA}/git/ref/tags%2Fv0.4.0`)
@@ -274,7 +296,7 @@ describe('resolveApply', () => {
         .get(
           `${ENVIRONMENTS}/contents/environments%2Fsandbox%2Fplatform.tfvars.json`
         )
-        .query(true)
+        .query({ ref: ENV_MAIN })
         .reply(200, fileContent({ environment: 'sandbox' }))
 
       const { matrix } = await resolveApply(
@@ -285,6 +307,8 @@ describe('resolveApply', () => {
         'infradev',
         'sandbox'
       ])
+      // Both schema 1 pins read the one commit main was resolved to, once.
+      expect(matrix.map((leg) => leg.settings)).toEqual([ENV_MAIN, ENV_MAIN])
     })
 
     test('refuses all with an environment, because they say different things', async () => {
@@ -390,6 +414,240 @@ describe('resolveApply', () => {
 
       await expect(resolveApply(tenantsInput())).resolves.toEqual({
         matrix: []
+      })
+    })
+  })
+
+  describe('at the settings a platform pin names', () => {
+    const configOf = (name) =>
+      join(process.env.RUNNER_TEMP, 'config-pinned', name)
+    const pinned = (env = {}, run = {}) =>
+      input(
+        { AIP_CONFIG: join(process.env.RUNNER_TEMP, 'config-pinned'), ...env },
+        run
+      )
+
+    // An environment's files at a commit of ai-platform-environments.
+    function filesAt(ref, name, { entries, global = { at: ref } } = {}) {
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref })
+        .reply(200, fileContent(registry(entries ?? [registryEntry({ name })])))
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/global.tfvars.json`)
+        .query({ ref })
+        .reply(200, fileContent(global))
+      nock(API)
+        .get(
+          `${ENVIRONMENTS}/contents/environments%2F${name}%2Fplatform.tfvars.json`
+        )
+        .query({ ref })
+        .reply(200, fileContent({ environment: name, at: ref }))
+    }
+
+    function registryOnMain(entries) {
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .times(2)
+        .reply(200, fileContent(registry(entries)))
+    }
+
+    test('copies the parameters at the commit, with no read of main for them, and names it as the leg settings', async () => {
+      headOfMain(DEPLOYMENTS)
+      registryOnMain([registryEntry()])
+      filesAt(SETTINGS_SHA, 'infradev')
+      pinOnMain(DEPLOYMENTS, SHA, pinSchema2())
+
+      const { matrix } = await resolveApply(
+        pinned({ AIP_ENVIRONMENT: 'infradev' })
+      )
+
+      expect(matrix).toEqual([{ ...INFRADEV_LEG, settings: SETTINGS_SHA }])
+      expect(
+        JSON.parse(
+          readFileSync(
+            join(
+              configOf('infradev'),
+              'environments/infradev/platform.tfvars.json'
+            ),
+            'utf8'
+          )
+        )
+      ).toEqual({ environment: 'infradev', at: SETTINGS_SHA })
+      expect(
+        JSON.parse(
+          readFileSync(join(configOf('infradev'), 'global.tfvars.json'), 'utf8')
+        )
+      ).toEqual({ at: SETTINGS_SHA })
+      // main of ai-platform-environments was never resolved.
+      expect(nock.pendingMocks()).toEqual([])
+    })
+
+    test('takes the Entra settings from the commit and the runner from main', async () => {
+      const { entra } = registryEntry()
+      headOfMain(DEPLOYMENTS)
+      registryOnMain([registryEntry({ runner: { group: 'aip-dev' } })])
+      filesAt(SETTINGS_SHA, 'infradev', {
+        entries: [
+          registryEntry({
+            runner: { group: 'old-group' },
+            entra: { ...entra, enabled: false }
+          })
+        ]
+      })
+      pinOnMain(DEPLOYMENTS, SHA, pinSchema2())
+
+      await expect(
+        resolveApply(pinned({ AIP_ENVIRONMENT: 'infradev' }))
+      ).resolves.toMatchObject({
+        matrix: [
+          {
+            runner: '{"group":"aip-dev"}',
+            entra_enabled: false,
+            team_registrations: false,
+            settings: SETTINGS_SHA
+          }
+        ]
+      })
+    })
+
+    test('gives each environment its own folder at its own commit', async () => {
+      headOfMain(DEPLOYMENTS)
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .times(2)
+        .reply(
+          200,
+          fileContent(
+            registry([registryEntry(), registryEntry({ name: 'sandbox' })])
+          )
+        )
+      filesAt(SETTINGS_SHA, 'infradev')
+      // The sandbox pin is schema 1: main of ai-platform-environments, once.
+      headOfMain(ENVIRONMENTS, ENV_MAIN)
+      filesAt(ENV_MAIN, 'sandbox')
+      pinOnMain(DEPLOYMENTS, SHA, pinSchema2())
+      nock(API)
+        .get(`${DEPLOYMENTS}/contents/environments%2Fsandbox%2Fplatform.json`)
+        .query({ ref: SHA })
+        .reply(200, fileContent(pin({ environment: 'sandbox' })))
+      nock(API)
+        .get(`${INFRA}/git/ref/tags%2Fv0.4.0`)
+        .reply(200, gitRef(INFRA_SHA))
+
+      const { matrix } = await resolveApply(pinned({ AIP_ALL: 'true' }))
+
+      expect(matrix.map((leg) => [leg.environment, leg.settings])).toEqual([
+        ['infradev', SETTINGS_SHA],
+        ['sandbox', ENV_MAIN]
+      ])
+      expect(
+        JSON.parse(
+          readFileSync(join(configOf('infradev'), 'global.tfvars.json'), 'utf8')
+        )
+      ).toEqual({ at: SETTINGS_SHA })
+      expect(
+        JSON.parse(
+          readFileSync(join(configOf('sandbox'), 'global.tfvars.json'), 'utf8')
+        )
+      ).toEqual({ at: ENV_MAIN })
+    })
+
+    test("applies the tenants of an environment at the platform pin's settings", async () => {
+      headOfMain(TENANTS)
+      registryOnMain([registryEntry()])
+      filesAt(SETTINGS_SHA, 'infradev')
+      pinOnMain(DEPLOYMENTS, 'main', pinSchema2())
+      nock(API)
+        .get(`${DEPLOYMENTS}/commits`)
+        .query({
+          path: 'environments/infradev/platform.json',
+          sha: 'main',
+          per_page: '1'
+        })
+        .reply(200, [{ sha: 'p1' }])
+      latestPlatformDeployment('p2')
+      nock(API)
+        .get(`${DEPLOYMENTS}/compare/p1...p2`)
+        .query(true)
+        .reply(200, comparison({ status: 'ahead' }))
+
+      await expect(
+        resolveApply(
+          pinned(
+            { AIP_STATE: 'tenants', AIP_ENVIRONMENT: 'infradev' },
+            { repo: 'ai-platform-tenants', eventName: 'workflow_dispatch' }
+          )
+        )
+      ).resolves.toMatchObject({ matrix: [{ settings: SETTINGS_SHA }] })
+    })
+
+    test('refuses a commit whose registry has no entry for the environment', async () => {
+      headOfMain(DEPLOYMENTS)
+      registryOnMain([registryEntry()])
+      filesAt(SETTINGS_SHA, 'infradev', {
+        entries: [registryEntry({ name: 'sandbox' })]
+      })
+      pinOnMain(DEPLOYMENTS, SHA, pinSchema2())
+
+      await expect(
+        resolveApply(pinned({ AIP_ENVIRONMENT: 'infradev' }))
+      ).rejects.toThrow(
+        `registry.json at ${SETTINGS_SHA} has no entry for infradev`
+      )
+    })
+
+    test('names the other settings of a pin that changes them, never main', async () => {
+      headOfMain(DEPLOYMENTS)
+      registryOnMain([registryEntry()])
+      filesAt(OTHER_SETTINGS_SHA, 'infradev')
+      pinOnMain(
+        DEPLOYMENTS,
+        SHA,
+        pinSchema2({
+          settings: OTHER_SETTINGS_SHA,
+          previousSettings: SETTINGS_SHA
+        })
+      )
+
+      await expect(
+        resolveApply(pinned({ AIP_ENVIRONMENT: 'infradev' }))
+      ).resolves.toMatchObject({
+        matrix: [{ settings: OTHER_SETTINGS_SHA }]
+      })
+    })
+  })
+
+  describe('where main has no entry for a schema 1 pin at the commit it resolved', () => {
+    test('refuses it, naming the commit', async () => {
+      headOfMain(DEPLOYMENTS)
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent(registry()))
+      headOfMain(ENVIRONMENTS, ENV_MAIN)
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: ENV_MAIN })
+        .reply(200, fileContent(registry([registryEntry({ name: 'sandbox' })])))
+      for (const path of [
+        'global.tfvars.json',
+        'environments%2Finfradev%2Fplatform.tfvars.json'
+      ]) {
+        nock(API)
+          .get(`${ENVIRONMENTS}/contents/${path}`)
+          .query({ ref: ENV_MAIN })
+          .reply(200, fileContent('{}'))
+      }
+      pinOnMain(DEPLOYMENTS, SHA)
+
+      await expect(
+        resolveApply(input({ AIP_ENVIRONMENT: 'infradev' }))
+      ).rejects.toMatchObject({
+        outcome: 'failed',
+        message: `infradev is not in the registry at ${ENV_MAIN}`
       })
     })
   })

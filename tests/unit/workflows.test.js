@@ -170,9 +170,10 @@ describe('submit-desired-state.yml', () => {
     }
     // Contract C4: stale-revision, paused and commit-conflict are the codes
     // the backend resubmits. Left unsent, the reconciler finds a failed run
-    // with no recorded refusal and reports it as a final submit-failed.
+    // with no recorded refusal and reports it as a final submit-failed. The
+    // two refusals of a schema 2 pin are final, and are sent the same way.
     expect(text).toContain(
-      `contains(fromJSON('["checks-failed","stale-revision","paused","commit-conflict"]'), env.AIP_FAILURE_CODE)`
+      `contains(fromJSON('["checks-failed","stale-revision","paused","commit-conflict","settings-not-on-main","release-before-settings-pin"]'), env.AIP_FAILURE_CODE)`
     )
   })
 
@@ -218,6 +219,16 @@ describe('apply-state.yml', () => {
     )
     expect(gate).toContain('command: pause-gate')
     expect(job(file, 'apply')).toMatch(/^ {4}needs: \[resolve, gate\]$/m)
+  })
+
+  test('reads each environment its own settings: a config folder per environment and the commit in the run report', () => {
+    const resolve = job(file, 'resolve')
+    const apply = job(file, 'apply')
+
+    // resolve-apply copies to config/{environment}; the artifact holds them all.
+    expect(resolve).toContain('AIP_CONFIG: config\n')
+    expect(apply).toContain('AIP_CONFIG: config/${{ matrix.environment }}\n')
+    expect(apply).toContain('AIP_SETTINGS: ${{ matrix.settings }}\n')
   })
 
   test('the apply job runs in the Environment with a Deployment, the baseline of the next apply', () => {

@@ -48,6 +48,31 @@ report too, which is what the reconciler reads) so the backend resubmits it. A b
 A hand run makes its own operation ID (`hand-{run ID}`) and is refused one that is passed in. A repeat dispatch of an
 operation that already committed commits nothing and sends `committed` again.
 
+### Settings: the parameters are read at the pin
+
+An environment's parameters (`global.tfvars.json`, its `platform.tfvars.json`, and the registry's `cdp` and `entra`
+for it) are read from `ai-platform-environments` at the commit its platform pin names, not from `main`, so a change
+there reaches an environment only when its pin moves:
+
+- **Schema 2 pin**: at `settings`. The registry is `main`'s with each environment's `cdp` and `entra` taken from that
+  commit; every other field (`runner`, `writers`, `autoPin`, `refs`) is read at `main`, so an old commit cannot bring
+  back a removed writer. A commit whose registry has no entry for the environment fails the run.
+- **Schema 1 pin**: at the one commit `main` was at when the run resolved it, for every file, so a copy never mixes two
+  commits.
+- The platform apply, the tenants apply, `validate.yml` and `submit`'s staging all read this way. `resolve-apply`
+  copies each environment to `config/{environment}` (one folder each, because each pin names its own settings), and
+  each leg carries `settings`, the commit read.
+- The run report gains `settings`, the commit read (added by `apply.sh` after `aip-checks run-report`, so it works at
+  every release; a report without it predates the field).
+
+`submit` of a schema 2 pin refuses, for every writer (the Portal API, the release, an engineer by hand), before any
+check and with nothing committed: `settings-not-on-main` (the comparison of `settings` with `main` of
+`ai-platform-environments` is not `ahead` or `identical`, or the commit is unknown) and `release-before-settings-pin`
+(the named release's `schemas/pin.schema.json` has no `schemaVersion` rule that accepts 2, or no such file). Both
+are sent as `checks-failed` with that `failureReason.code` and `retryable: false`. A GitHub read that fails commits
+nothing and fails the run without a refusal event, so the reconciler dispatches it again. The ledger rules
+(`previousSettings`, no schema 1 pin over a schema 2 pin) are `aip-checks`', run as the other pin rules.
+
 ## Events
 
 Every `submit`, apply and `pause.yml` run sends its status to the events queue as `aip.gitops.event/1`
@@ -56,7 +81,7 @@ Portal API follows the run without polling GitHub:
 
 | Run    | Events                                                                                                                                                                                                                                                                                                                                                                                                                                                              |
 | ------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| submit | `requested` (adds the run to the operation), then `committed`, or `checks-failed` with a failure reason (`checks-failed`, or the retryable `stale-revision`, `paused` or `commit-conflict`)                                                                                                                                                                                                                                                                         |
+| submit | `requested` (adds the run to the operation), then `committed`, or `checks-failed` with a failure reason (`checks-failed`, `settings-not-on-main` or `release-before-settings-pin`, or the retryable `stale-revision`, `paused` or `commit-conflict`)                                                                                                                                                                                                                |
 | apply  | `deploying` after the preflight and the pause check, then `deployed` or `deploy-failed` (with `failingTeams` and `attributable`), for each ID in the run report's `operations[].operationIds[]`; a commit with no operation ID is a `break-glass` event (with the pull request that carried it) or, with none, an `apply` event about the commit; a run with no operation is one event about the commit it applied. A superseded, empty or cancelled run sends none |
 | pause  | `paused` or `resumed` for the environment                                                                                                                                                                                                                                                                                                                                                                                                                           |
 

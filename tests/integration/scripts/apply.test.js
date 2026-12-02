@@ -478,6 +478,61 @@ describe('apply.sh report', () => {
       )
     ).not.toHaveProperty('events')
   })
+
+  describe('settings, the commit of ai-platform-environments the run read', () => {
+    const SETTINGS = '5'.repeat(40)
+    const reportOf = () =>
+      JSON.parse(
+        readFileSync(join(workspace.dir, 'run-report-infradev.json'), 'utf8')
+      )
+
+    test('names the settings commit a schema 2 pin carries', () => {
+      const result = run('report', {
+        AIP_OUTCOME: 'success',
+        AIP_SETTINGS: SETTINGS
+      })
+
+      expect(result.status).toBe(0)
+      expect(reportOf().settings).toBe(SETTINGS)
+      expect(reportOf().outcome).toBe('success')
+    })
+
+    test('names the main commit resolved for a schema 1 pin, the same way', () => {
+      run('report', { AIP_OUTCOME: 'success', AIP_SETTINGS: 'e'.repeat(40) })
+
+      expect(reportOf().settings).toBe('e'.repeat(40))
+    })
+
+    test('keeps the events publish-event put in the report beside it', () => {
+      const events = [{ eventId: 'op-00000001:deploying:123:1' }]
+      workspace.write('run-report-infradev.json', JSON.stringify({ events }))
+
+      run('report', { AIP_OUTCOME: 'success', AIP_SETTINGS: SETTINGS })
+
+      expect(reportOf()).toMatchObject({ settings: SETTINGS, events })
+    })
+
+    test('is on a held run recorded as paused too', () => {
+      run('report', { AIP_OUTCOME: 'paused', AIP_SETTINGS: SETTINGS })
+
+      expect(reportOf()).toMatchObject({
+        outcome: 'paused',
+        settings: SETTINGS
+      })
+    })
+
+    test('is left out when the run was not given one, as a report from before it', () => {
+      run('report', { AIP_OUTCOME: 'success' })
+
+      expect(reportOf()).not.toHaveProperty('settings')
+    })
+
+    test('is in the first report, before the plan, too', () => {
+      run('operations', { AIP_SETTINGS: SETTINGS })
+
+      expect(reportOf().settings).toBe(SETTINGS)
+    })
+  })
 })
 
 describe('apply.sh operations', () => {

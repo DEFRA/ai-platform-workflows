@@ -2,6 +2,7 @@ import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 
 import { OutcomeError } from './outcome.js'
+import { acceptsSchemaVersion } from './pin-schema.js'
 
 // The REST API version the GitOps contract is written against; with it a
 // workflow dispatch returns the run it started.
@@ -343,6 +344,65 @@ async function dispatchWorkflow(octokit, { owner, repo, workflow, inputs }) {
 }
 
 /**
+ * Whether a commit is on main: main includes it, which the comparison of
+ * the commit with main reports as `ahead` or `identical`. A commit GitHub
+ * does not know (404), one on a branch (`diverged`) and one past main
+ * (`behind`) are not. Any other failure is raised, so nothing is decided on
+ * a read that did not happen.
+ *
+ * @param {object} octokit - Client that can read the repository.
+ * @param {{owner: string, repo: string, sha: string}} commit
+ * @returns {Promise<boolean>} True when the commit is on main.
+ */
+async function isOnMain(octokit, { owner, repo, sha }) {
+  const response = await unless404(
+    octokit.rest.repos.compareCommitsWithBasehead({
+      owner,
+      repo,
+      basehead: `${sha}...main`,
+      per_page: 1
+    })
+  )
+
+  return (
+    response?.data.status === 'ahead' || response?.data.status === 'identical'
+  )
+}
+
+/**
+ * Whether a release of ai-platform-infra has a pin schema that accepts a
+ * `schemaVersion`, read from the release's own `schemas/pin.schema.json`. A
+ * release with no such file (before the schema, or no such tag), or one whose
+ * rule cannot be read, does not. Any other failure is raised.
+ *
+ * @param {object} octokit - Client that can read ai-platform-infra.
+ * @param {string} owner - Organisation of the GitOps repositories.
+ * @param {string} release - A release tag vX.Y.Z.
+ * @param {number} version - The `schemaVersion` asked about.
+ * @returns {Promise<boolean>} True when the release accepts it.
+ */
+async function releaseAcceptsSchema(octokit, owner, release, version) {
+  const text = await readFile(octokit, {
+    ...gitopsRepo(owner, 'infra'),
+    path: 'schemas/pin.schema.json',
+    ref: release
+  })
+
+  if (text === null) {
+    return false
+  }
+
+  try {
+    return acceptsSchemaVersion(
+      JSON.parse(text).properties?.schemaVersion,
+      version
+    )
+  } catch {
+    return false
+  }
+}
+
+/**
  * Where the environments' parameters are copied to: AIP_CONFIG, or `config`
  * in the workspace.
  *
@@ -353,33 +413,114 @@ function configDir(env) {
   return env.AIP_CONFIG || 'config'
 }
 
+// What a settings commit pins of an environment's registry entry (design:
+// plan section 3). Every other field is read at main, so an old commit cannot
+// bring back a removed writer or a changed runner.
+const PINNED_BY_SETTINGS = ['cdp', 'entra']
+
+function composeRegistry(onMain, atCommit, environments, ref) {
+  return {
+    ...onMain,
+    environments: onMain.environments.map((entry) => {
+      if (!environments.includes(entry.name)) {
+        return entry
+      }
+
+      const pinned = atCommit.environments?.find((e) => e.name === entry.name)
+
+      if (!pinned) {
+        throw new Error(
+          `ai-platform-environments registry.json at ${ref} has no entry for ${entry.name}`
+        )
+      }
+
+      const composed = { ...entry }
+      for (const field of PINNED_BY_SETTINGS) {
+        if (field in pinned) {
+          composed[field] = pinned[field]
+        } else {
+          delete composed[field]
+        }
+      }
+
+      return composed
+    })
+  }
+}
+
+async function readEnvironmentsFile(octokit, repository, path, ref) {
+  const text = await readFile(octokit, { ...repository, path, ref })
+
+  if (text === null) {
+    throw new Error(
+      `ai-platform-environments has no ${path}${ref === 'main' ? '' : ` at ${ref}`}`
+    )
+  }
+
+  return text
+}
+
 /**
  * Copies the shared parameters, the registry and each environment's
- * parameters from main of ai-platform-environments into a folder laid out
- * like that repository, for the checks and Terraform.
+ * parameters from ai-platform-environments into a folder laid out like that
+ * repository, for the checks and Terraform. They are read at `ref`: main, or
+ * the commit a pin's `settings` names, or the one commit main was resolved to
+ * for a schema 1 pin, so every file comes from the same place. With `compose`
+ * the registry is main's, with the `cdp` and `entra` of each environment taken
+ * from the commit (a pin names the settings of those two, nothing else of the
+ * registry).
  *
  * @param {object} octokit - Client that can read ai-platform-environments.
- * @param {{owner: string, environments: string[], dir: string}} input
- * @returns {Promise<void>} Resolves when every file is written.
+ * @param {object} input - What to copy, and from where.
+ * @param {string} input.owner - Organisation of the GitOps repositories.
+ * @param {string[]} input.environments - Registry entry names.
+ * @param {string} input.dir - Folder to write.
+ * @param {string} [input.ref] - Branch or commit to read; main by default.
+ * @param {boolean} [input.compose] - Compose the registry (above) rather
+ *   than read it at `ref`.
+ * @returns {Promise<{environments: object[]}>} The registry as written.
  */
-async function writeEnvironmentsConfig(octokit, { owner, environments, dir }) {
+async function writeEnvironmentsConfig(
+  octokit,
+  { owner, environments, dir, ref = 'main', compose = false }
+) {
   const repository = gitopsRepo(owner, 'environments')
   const paths = [
-    'registry.json',
     'global.tfvars.json',
     ...environments.map((name) => `environments/${name}/platform.tfvars.json`)
   ]
+  const files = new Map()
+  const registryText = await readEnvironmentsFile(
+    octokit,
+    repository,
+    'registry.json',
+    ref
+  )
+  let registry = JSON.parse(registryText)
+  files.set('registry.json', registryText)
+
+  if (compose) {
+    registry = composeRegistry(
+      JSON.parse(
+        await readEnvironmentsFile(octokit, repository, 'registry.json', 'main')
+      ),
+      registry,
+      environments,
+      ref
+    )
+    files.set('registry.json', `${JSON.stringify(registry, null, 2)}\n`)
+  }
 
   for (const path of paths) {
-    const text = await readFile(octokit, { ...repository, path, ref: 'main' })
+    files.set(path, await readEnvironmentsFile(octokit, repository, path, ref))
+  }
 
-    if (text === null) {
-      throw new Error(`ai-platform-environments has no ${path}`)
-    }
-
+  for (const [path, text] of files) {
     await mkdir(dirname(join(dir, path)), { recursive: true })
     await writeFile(join(dir, path), text)
   }
+
+  return registry
 }
 
 /**
@@ -405,11 +546,13 @@ export {
   gitopsRepo,
   headOfMain,
   includesCommit,
+  isOnMain,
   lastApplied,
   latestDeployment,
   readBlob,
   readFile,
   readJson,
+  releaseAcceptsSchema,
   tagCommit,
   verifyRelease,
   withApiVersion,

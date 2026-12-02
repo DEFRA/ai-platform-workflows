@@ -2,8 +2,16 @@ import { spawnSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
-import { configDir, writeEnvironmentsConfig, writeSummary } from './github.js'
 import {
+  configDir,
+  gitopsRepo,
+  isOnMain,
+  releaseAcceptsSchema,
+  writeEnvironmentsConfig,
+  writeSummary
+} from './github.js'
+import {
+  createSettingsReader,
   environmentName,
   kindOf,
   OutcomeError,
@@ -12,6 +20,8 @@ import {
 import { heldBack } from './pause.js'
 
 const ACTIONS = new Set(['write', 'remove', 'revert'])
+const COMMIT_SHA = /^[0-9a-f]{40}$/
+const RELEASE_TAG = /^v\d+\.\d+\.\d+$/
 const OPERATION_ID = /^[a-z0-9][a-z0-9-]{7,63}$/
 const TRACE_PARENT = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/
 const CDP_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/
@@ -126,6 +136,58 @@ function parsedDocument(env) {
 }
 
 /**
+ * The two refusals of a schema 2 pin that need a read outside the state
+ * repository, for every writer (a person at the Portal, the release, an
+ * engineer by hand): its `settings` must be a commit on main of
+ * ai-platform-environments, and its `release` must be one whose own pin
+ * schema accepts schema 2, because the checks that validate the pin run at
+ * the release. The ledger rules (`previousSettings`, no schema 1 over schema 2)
+ * are the checks', which `desired-state.sh` runs next. A read that fails is
+ * raised as it is, so nothing is committed and the run fails retryably (no
+ * refusal event is sent; the reconciler dispatches it again).
+ *
+ * @param {object} app - App client that can read the GitOps repositories.
+ * @param {string} owner - Organisation of the GitOps repositories.
+ * @param {{settings: unknown, release: unknown}} document - The schema 2 pin.
+ * @returns {Promise<void>} Resolves when the pin may go on to the checks.
+ */
+async function refuseUnsafeSettingsPin(app, owner, { settings, release }) {
+  // Pattern-checked before either becomes part of a request.
+  if (!COMMIT_SHA.test(settings ?? '')) {
+    throw new OutcomeError(
+      'checks-failed',
+      'settings must be a lowercase 40-character commit SHA'
+    )
+  }
+
+  if (!RELEASE_TAG.test(release ?? '')) {
+    throw new OutcomeError(
+      'checks-failed',
+      'release must be a tag vX.Y.Z at schema 2'
+    )
+  }
+
+  if (
+    !(await isOnMain(app, {
+      ...gitopsRepo(owner, 'environments'),
+      sha: settings
+    }))
+  ) {
+    throw new OutcomeError(
+      'settings-not-on-main',
+      `settings ${settings} is not a commit on main of ai-platform-environments`
+    )
+  }
+
+  if (!(await releaseAcceptsSchema(app, owner, release, 2))) {
+    throw new OutcomeError(
+      'release-before-settings-pin',
+      `ai-platform-infra ${release} has no pin schema that accepts schema 2; choose a release that does`
+    )
+  }
+}
+
+/**
  * Who a change is attributed to. The workflow's own App dispatches for the
  * Portal API and the release, which name the signed-in person or the
  * automation in requested_by; anyone else who dispatches is recorded by the
@@ -229,7 +291,11 @@ async function commitOf(github, { owner, repo }, path, operationId) {
  * the environment is paused, reports an operation that already committed
  * (`existing`, exporting AIP_OUTCOME), and otherwise resolves the release the
  * change is validated at and copies the environment's parameters to
- * AIP_CONFIG. Nothing is written to Git. Exports AIP_KIND, AIP_OPERATION_ID,
+ * AIP_CONFIG, read at the settings the pin in force names (schema 2) or at
+ * one resolved commit of main (schema 1). A schema 2 pin is refused first, for
+ * every writer, with `settings-not-on-main` or `release-before-settings-pin`
+ * (the codes of its `checks-failed` event). Nothing is written to Git.
+ * Exports AIP_KIND, AIP_OPERATION_ID,
  * AIP_REQUESTER, AIP_RELEASE, AIP_SHA and AIP_DOCUMENT_FILE.
  *
  * Inputs: AIP_ACTION, AIP_ENVIRONMENT, AIP_PATH, AIP_DOCUMENT,
@@ -302,7 +368,12 @@ async function prepareSubmit({ github, app, context, core, env }) {
   }
 
   const environment = environmentName(env.AIP_ENVIRONMENT)
-  const { release, sha } = await pinnedRelease({
+
+  if (kind === 'pins' && document?.schemaVersion === 2) {
+    await refuseUnsafeSettingsPin(app, context.repo.owner, document)
+  }
+
+  const pinned = await pinnedRelease({
     github,
     app,
     context,
@@ -318,15 +389,18 @@ async function prepareSubmit({ github, app, context, core, env }) {
     core.exportVariable('AIP_DOCUMENT_FILE', file)
   }
 
+  // The parameters are read as the environment runs them: at what the pin in
+  // force names (the one being written, for a first pin).
   await writeEnvironmentsConfig(app, {
     owner: context.repo.owner,
     environments: [environment],
-    dir: configDir(env)
+    dir: configDir(env),
+    ...(await createSettingsReader(app, context.repo.owner)(pinned))
   })
-  core.exportVariable('AIP_RELEASE', release)
-  core.exportVariable('AIP_SHA', sha)
+  core.exportVariable('AIP_RELEASE', pinned.release)
+  core.exportVariable('AIP_SHA', pinned.sha)
 
-  return { kind, operationId, release, sha }
+  return { kind, operationId, release: pinned.release, sha: pinned.sha }
 }
 
 function headMoved(error) {

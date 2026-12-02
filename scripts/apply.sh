@@ -18,7 +18,8 @@
 # ai-platform-environments) and the setup action's ai-platform-infra.
 # In: AIP_STATE, AIP_ENVIRONMENT, AIP_RELEASE, AIP_ENTRA_ENABLED (platform),
 #     AIP_TEAM_REGISTRATIONS (tenants), AIP_BASE,
-#     AIP_INFRA, AIP_CHECKS, AIP_CONFIG, AIP_OUTCOME (report), the break-glass
+#     AIP_INFRA, AIP_CHECKS, AIP_CONFIG, AIP_SETTINGS (report), AIP_OUTCOME
+#     (report), the break-glass
 #     AIP_BREAK_GLASS, AIP_ALLOW_DESTROY and AIP_FORCE_UNLOCK, and ARM_*.
 # Out: entra_deletes in GITHUB_OUTPUT (plan), how many Entra objects the plan
 #      deletes.
@@ -202,6 +203,15 @@ build_report() {
 
   if [[ "$events" != '[]' ]]; then
     jq --argjson events "$events" '.events = $events' "$report_file" > "$report_file.tmp"
+    mv "$report_file.tmp" "$report_file"
+  fi
+
+  # The commit of ai-platform-environments this run read its parameters at:
+  # the pin's settings, or for a schema 1 pin the one main commit resolved
+  # (resolve-apply). Added here, not by aip-checks, so it works at every
+  # release; a report without it predates the field.
+  if [[ -n "${AIP_SETTINGS:-}" ]]; then
+    jq --arg settings "$AIP_SETTINGS" '.settings = $settings' "$report_file" > "$report_file.tmp"
     mv "$report_file.tmp" "$report_file"
   fi
 }

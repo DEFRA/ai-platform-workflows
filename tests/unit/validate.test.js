@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+
 import nock from 'nock'
 
 import { prepareValidation } from '../../src/validate.js'
@@ -8,7 +11,13 @@ import {
   pullRequestFile,
   review
 } from '../fixtures/github-api.js'
-import { INFRA_SHA, pin } from '../fixtures/gitops-documents.js'
+import {
+  INFRA_SHA,
+  pin,
+  pinSchema2,
+  registry,
+  SETTINGS_SHA
+} from '../fixtures/gitops-documents.js'
 import {
   API,
   commandInput,
@@ -46,7 +55,15 @@ function reviews(repo, list) {
     .reply(200, list)
 }
 
+// A schema 1 pin reads the parameters at the one commit main of
+// ai-platform-environments is at, resolved once.
+const ENV_MAIN = '9'.repeat(40)
+
 function environmentsRepo() {
+  nock(API)
+    .get(`${ENVIRONMENTS}/git/ref/heads%2Fmain`)
+    .reply(200, gitRef(ENV_MAIN))
+
   for (const path of [
     'registry.json',
     'global.tfvars.json',
@@ -54,8 +71,29 @@ function environmentsRepo() {
   ]) {
     nock(API)
       .get(`${ENVIRONMENTS}/contents/${path}`)
-      .query({ ref: 'main' })
-      .reply(200, fileContent('{}\n'))
+      .query({ ref: ENV_MAIN })
+      .reply(200, fileContent(path === 'registry.json' ? registry() : '{}\n'))
+  }
+}
+
+// A schema 2 pin reads at the commit it names, with the registry composed from
+// main.
+function environmentsAt(settings) {
+  for (const ref of ['main', settings]) {
+    nock(API)
+      .get(`${ENVIRONMENTS}/contents/registry.json`)
+      .query({ ref })
+      .reply(200, fileContent(registry()))
+  }
+
+  for (const path of [
+    'global.tfvars.json',
+    'environments%2Finfradev%2Fplatform.tfvars.json'
+  ]) {
+    nock(API)
+      .get(`${ENVIRONMENTS}/contents/${path}`)
+      .query({ ref: settings })
+      .reply(200, fileContent(`{"at":"${settings}"}\n`))
   }
 }
 
@@ -95,6 +133,59 @@ describe('prepareValidation', () => {
       AIP_APPROVERS: 'engineer-1'
     })
     expect(jobSummary()).toContain('### infradev at v0.4.0')
+  })
+
+  test('validates a team file at the settings the environment pin names (schema 2)', async () => {
+    changedFiles(TENANTS, [pullRequestFile('environments/infradev/alpha.json')])
+    nock(API)
+      .get(`${DEPLOYMENTS}/contents/${PIN}`)
+      .query({ ref: 'main' })
+      .reply(200, fileContent(pinSchema2()))
+    tagResolves()
+    reviews(TENANTS, [])
+    environmentsAt(SETTINGS_SHA)
+
+    await expect(prepareValidation(input())).resolves.toEqual({
+      environment: 'infradev',
+      release: 'v0.4.0'
+    })
+    expect(
+      readFileSync(
+        join(process.env.RUNNER_TEMP, 'config', 'global.tfvars.json'),
+        'utf8'
+      )
+    ).toBe(`{"at":"${SETTINGS_SHA}"}\n`)
+  })
+
+  test('validates a pin change at the settings of the pin it replaces', async () => {
+    changedFiles(DEPLOYMENTS, [
+      pullRequestFile('environments/infradev/platform.json')
+    ])
+    nock(API)
+      .get(`${DEPLOYMENTS}/contents/${PIN}`)
+      .query({ ref: HEAD })
+      .reply(200, fileContent(pinSchema2({ settings: '7'.repeat(40) })))
+    nock(API)
+      .get(`${DEPLOYMENTS}/contents/${PIN}`)
+      .query({ ref: SHA })
+      .reply(200, fileContent(pinSchema2()))
+    tagResolves()
+    reviews(DEPLOYMENTS, [])
+    environmentsAt(SETTINGS_SHA)
+
+    await prepareValidation(
+      input(
+        pullRequest({ head: { ref: 'engineer/pin', sha: HEAD } }),
+        'ai-platform-deployments'
+      )
+    )
+
+    expect(
+      readFileSync(
+        join(process.env.RUNNER_TEMP, 'config', 'global.tfvars.json'),
+        'utf8'
+      )
+    ).toBe(`{"at":"${SETTINGS_SHA}"}\n`)
   })
 
   test('validates a pin change at the release the environment runs now', async () => {

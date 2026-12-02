@@ -4,7 +4,13 @@ import {
   writeEnvironmentsConfig,
   writeSummary
 } from './github.js'
-import { kindOf, OutcomeError, pinnedRelease, pinPath } from './gitops.js'
+import {
+  createSettingsReader,
+  kindOf,
+  OutcomeError,
+  pinnedRelease,
+  pinPath
+} from './gitops.js'
 
 const ENVIRONMENT_FOLDER = /^environments\/([a-z][a-z0-9]{1,15})\//
 
@@ -63,8 +69,9 @@ async function approversOfHead(github, context, pull) {
 /**
  * prepare-validation: the facts the checks need about a state repository
  * pull request. Finds the one environment it changes, resolves that
- * environment's pinned release and copies its parameters to AIP_CONFIG, and
- * exports AIP_KIND, AIP_ENVIRONMENT, AIP_RELEASE, AIP_SHA, AIP_BASE_SHA,
+ * environment's pinned release and copies its parameters to AIP_CONFIG, read
+ * at the settings that pin names (one resolved commit of main for a schema 1
+ * pin), and exports AIP_KIND, AIP_ENVIRONMENT, AIP_RELEASE, AIP_SHA, AIP_BASE_SHA,
  * AIP_HEAD_SHA, AIP_AUTHOR, AIP_LABELS and AIP_APPROVERS.
  *
  * A pull request that changes nothing under environments/ (a change to
@@ -116,7 +123,7 @@ async function prepareValidation({ github, app, context, core, env }) {
   }
 
   const [environment] = environments
-  const { release, sha } = await pinnedRelease({
+  const pinned = await pinnedRelease({
     github,
     app,
     context,
@@ -132,12 +139,16 @@ async function prepareValidation({ github, app, context, core, env }) {
           })
         : null
   })
+  const { release, sha } = pinned
   const approvers = await approversOfHead(github, context, pull)
 
+  // The parameters at the settings the pin in force names, as the apply reads
+  // them (a schema 1 pin: one resolved commit of main).
   await writeEnvironmentsConfig(app, {
     owner: context.repo.owner,
     environments: [environment],
-    dir: configDir(env)
+    dir: configDir(env),
+    ...(await createSettingsReader(app, context.repo.owner)(pinned))
   })
 
   const facts = {

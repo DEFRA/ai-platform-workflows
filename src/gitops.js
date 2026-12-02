@@ -1,4 +1,4 @@
-import { gitopsRepo, readJson, verifyRelease } from './github.js'
+import { gitopsRepo, headOfMain, readJson, verifyRelease } from './github.js'
 import { OutcomeError } from './outcome.js'
 
 const ENVIRONMENT_NAME = /^[a-z][a-z0-9]{1,15}$/
@@ -64,7 +64,9 @@ function pinPath(environment) {
  * @param {string} input.environment - Registry entry name.
  * @param {string} [input.ref] - Where to read a pin in this repository.
  * @param {object | null} [input.fallback] - The pin being added.
- * @returns {Promise<{release: string, sha: string}>} The verified release.
+ * @returns {Promise<{release: string, sha: string, schemaVersion: number,
+ *   settings: string | null}>} The verified release, and what the pin names
+ *   of the settings its parameters are read at (none at schema 1).
  */
 async function pinnedRelease({
   github,
@@ -98,7 +100,47 @@ async function pinnedRelease({
 
   await verifyRelease(app, owner, pin)
 
-  return { release: pin.release, sha: pin.sha }
+  return {
+    release: pin.release,
+    sha: pin.sha,
+    // Schema 1 names no settings; its parameters are read at main.
+    schemaVersion: pin.schemaVersion ?? 1,
+    settings: pin.settings ?? null
+  }
 }
 
-export { environmentName, kindOf, OutcomeError, pinnedRelease, pinPath }
+/**
+ * How to read the environments' parameters for a pin: a schema 2 pin names
+ * its settings commit, and the registry is composed from it (`cdp` and
+ * `entra` at the commit, everything else at main). A schema 1 pin has none,
+ * so everything is read at the one commit main of ai-platform-environments
+ * is at; that commit is resolved on the first schema 1 pin the reader meets
+ * and reused, so every copy of one run reads the same files.
+ *
+ * @param {object} app - App client that can read ai-platform-environments.
+ * @param {string} owner - Organisation of the GitOps repositories.
+ * @returns {(pin: {schemaVersion: number, settings: string | null}) =>
+ *   Promise<{ref: string, compose: boolean}>} The reader.
+ */
+function createSettingsReader(app, owner) {
+  let main
+
+  return async ({ schemaVersion, settings }) => {
+    if (schemaVersion === 2) {
+      return { ref: settings, compose: true }
+    }
+
+    main ??= headOfMain(app, gitopsRepo(owner, 'environments'))
+
+    return { ref: await main, compose: false }
+  }
+}
+
+export {
+  createSettingsReader,
+  environmentName,
+  kindOf,
+  OutcomeError,
+  pinnedRelease,
+  pinPath
+}

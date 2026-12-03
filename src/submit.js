@@ -6,6 +6,7 @@ import {
   configDir,
   gitopsRepo,
   isOnMain,
+  readEnvironmentsConfig,
   releaseAcceptsSchema,
   writeEnvironmentsConfig,
   writeSummary
@@ -136,22 +137,30 @@ function parsedDocument(env) {
 }
 
 /**
- * The two refusals of a schema 2 pin that need a read outside the state
+ * The refusals of a schema 2 pin that need a read outside the state
  * repository, for every writer (a person at the Portal, the release, an
  * engineer by hand): its `settings` must be a commit on main of
- * ai-platform-environments, and its `release` must be one whose own pin
+ * ai-platform-environments, its `release` must be one whose own pin
  * schema accepts schema 2, because the checks that validate the pin run at
- * the release. The ledger rules (`previousSettings`, no schema 1 over schema 2)
+ * the release, and the settings must hold the environment's registry entry and
+ * parameter files, so an apply of the pin can read them. The ledger rules
+ * (`previousSettings`, no schema 1 over schema 2)
  * are the checks', which `desired-state.sh` runs next. A read that fails is
  * raised as it is, so nothing is committed and the run fails retryably (no
  * refusal event is sent; the reconciler dispatches it again).
  *
  * @param {object} app - App client that can read the GitOps repositories.
  * @param {string} owner - Organisation of the GitOps repositories.
+ * @param {string} environment - Registry entry name, already checked.
  * @param {{settings: unknown, release: unknown}} document - The schema 2 pin.
  * @returns {Promise<void>} Resolves when the pin may go on to the checks.
  */
-async function refuseUnsafeSettingsPin(app, owner, { settings, release }) {
+async function refuseUnsafeSettingsPin(
+  app,
+  owner,
+  environment,
+  { settings, release }
+) {
   // Pattern-checked before either becomes part of a request.
   if (!COMMIT_SHA.test(settings ?? '')) {
     throw new OutcomeError(
@@ -185,6 +194,17 @@ async function refuseUnsafeSettingsPin(app, owner, { settings, release }) {
       `ai-platform-infra ${release} has no pin schema that accepts schema 2; choose a release that does`
     )
   }
+
+  // The new pin's own settings must hold what the environment needs, or the
+  // pin would be committed and every apply, later submit and validation of the
+  // environment would fail on it with nothing to retry. A missing registry
+  // entry or parameter file is a checks-failed refusal (never retryable).
+  await readEnvironmentsConfig(app, {
+    owner,
+    environments: [environment],
+    ref: settings,
+    compose: true
+  })
 }
 
 /**
@@ -370,7 +390,12 @@ async function prepareSubmit({ github, app, context, core, env }) {
   const environment = environmentName(env.AIP_ENVIRONMENT)
 
   if (kind === 'pins' && document?.schemaVersion === 2) {
-    await refuseUnsafeSettingsPin(app, context.repo.owner, document)
+    await refuseUnsafeSettingsPin(
+      app,
+      context.repo.owner,
+      environment,
+      document
+    )
   }
 
   const pinned = await pinnedRelease({

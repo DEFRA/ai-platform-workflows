@@ -429,7 +429,8 @@ function composeRegistry(onMain, atCommit, environments, ref) {
       const pinned = atCommit.environments?.find((e) => e.name === entry.name)
 
       if (!pinned) {
-        throw new Error(
+        throw new OutcomeError(
+          'checks-failed',
           `ai-platform-environments registry.json at ${ref} has no entry for ${entry.name}`
         )
       }
@@ -448,11 +449,15 @@ function composeRegistry(onMain, atCommit, environments, ref) {
   }
 }
 
+// A file or entry the commit does not have is a permanent fault of that
+// commit, not a read that failed, so it is a refusal (checks-failed), which
+// nothing retries. A read that fails (GitHub down) is raised as it is.
 async function readEnvironmentsFile(octokit, repository, path, ref) {
   const text = await readFile(octokit, { ...repository, path, ref })
 
   if (text === null) {
-    throw new Error(
+    throw new OutcomeError(
+      'checks-failed',
       `ai-platform-environments has no ${path}${ref === 'main' ? '' : ` at ${ref}`}`
     )
   }
@@ -461,28 +466,29 @@ async function readEnvironmentsFile(octokit, repository, path, ref) {
 }
 
 /**
- * Copies the shared parameters, the registry and each environment's
- * parameters from ai-platform-environments into a folder laid out like that
- * repository, for the checks and Terraform. They are read at `ref`: main, or
- * the commit a pin's `settings` names, or the one commit main was resolved to
- * for a schema 1 pin, so every file comes from the same place. With `compose`
- * the registry is main's, with the `cdp` and `entra` of each environment taken
- * from the commit (a pin names the settings of those two, nothing else of the
- * registry).
+ * Reads the shared parameters, the registry and each environment's
+ * parameters from ai-platform-environments, without writing anything. They
+ * are read at `ref`: main, or the commit a pin's `settings` names, or the one
+ * commit main was resolved to for a schema 1 pin, so every file comes from the
+ * same place. With `compose` the registry is main's, with the `cdp` and
+ * `entra` of each environment taken from the commit (a pin names the settings
+ * of those two, nothing else of the registry). A missing registry entry or
+ * file is a `checks-failed` refusal.
  *
  * @param {object} octokit - Client that can read ai-platform-environments.
- * @param {object} input - What to copy, and from where.
+ * @param {object} input - What to read, and from where.
  * @param {string} input.owner - Organisation of the GitOps repositories.
  * @param {string[]} input.environments - Registry entry names.
- * @param {string} input.dir - Folder to write.
  * @param {string} [input.ref] - Branch or commit to read; main by default.
  * @param {boolean} [input.compose] - Compose the registry (above) rather
  *   than read it at `ref`.
- * @returns {Promise<{environments: object[]}>} The registry as written.
+ * @returns {Promise<{registry: {environments: object[]},
+ *   files: Map<string, string>}>} The registry, and every file by its path
+ *   in ai-platform-environments.
  */
-async function writeEnvironmentsConfig(
+async function readEnvironmentsConfig(
   octokit,
-  { owner, environments, dir, ref = 'main', compose = false }
+  { owner, environments, ref = 'main', compose = false }
 ) {
   const repository = gitopsRepo(owner, 'environments')
   const paths = [
@@ -514,6 +520,21 @@ async function writeEnvironmentsConfig(
   for (const path of paths) {
     files.set(path, await readEnvironmentsFile(octokit, repository, path, ref))
   }
+
+  return { registry, files }
+}
+
+/**
+ * Copies what `readEnvironmentsConfig` reads into a folder laid out like
+ * ai-platform-environments, for the checks and Terraform.
+ *
+ * @param {object} octokit - Client that can read ai-platform-environments.
+ * @param {object} input - As readEnvironmentsConfig, and where to write.
+ * @param {string} input.dir - Folder to write.
+ * @returns {Promise<{environments: object[]}>} The registry as written.
+ */
+async function writeEnvironmentsConfig(octokit, { dir, ...read }) {
+  const { registry, files } = await readEnvironmentsConfig(octokit, read)
 
   for (const [path, text] of files) {
     await mkdir(dirname(join(dir, path)), { recursive: true })
@@ -550,6 +571,7 @@ export {
   lastApplied,
   latestDeployment,
   readBlob,
+  readEnvironmentsConfig,
   readFile,
   readJson,
   releaseAcceptsSchema,

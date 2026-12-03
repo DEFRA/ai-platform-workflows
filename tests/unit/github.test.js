@@ -13,6 +13,7 @@ import {
   lastApplied,
   readFile,
   readJson,
+  readEnvironmentsConfig,
   releaseAcceptsSchema,
   tagCommit,
   verifyRelease,
@@ -477,9 +478,11 @@ describe('writeEnvironmentsConfig', () => {
         environments: ['sandbox'],
         dir: join(process.env.RUNNER_TEMP, 'config')
       })
-    ).rejects.toThrow(
-      'ai-platform-environments has no environments/sandbox/platform.tfvars.json'
-    )
+    ).rejects.toMatchObject({
+      outcome: 'checks-failed',
+      message:
+        'ai-platform-environments has no environments/sandbox/platform.tfvars.json'
+    })
   })
 
   describe('at a settings commit', () => {
@@ -611,9 +614,12 @@ describe('writeEnvironmentsConfig', () => {
         .query({ ref: 'main' })
         .reply(200, fileContent({ environments: [entry('infradev')] }))
 
-      await expect(write({ ref: SETTINGS, compose: true })).rejects.toThrow(
-        `ai-platform-environments registry.json at ${SETTINGS} has no entry for infradev`
-      )
+      await expect(
+        write({ ref: SETTINGS, compose: true })
+      ).rejects.toMatchObject({
+        outcome: 'checks-failed',
+        message: `ai-platform-environments registry.json at ${SETTINGS} has no entry for infradev`
+      })
     })
 
     test('keeps the registry of main as it is where main has no entry for the environment', async () => {
@@ -648,9 +654,36 @@ describe('writeEnvironmentsConfig', () => {
         .query(true)
         .reply(200, fileContent('{}'))
 
-      await expect(write({ ref: SETTINGS, compose: true })).rejects.toThrow(
-        'ai-platform-environments has no registry.json'
+      await expect(
+        write({ ref: SETTINGS, compose: true })
+      ).rejects.toMatchObject({
+        outcome: 'checks-failed',
+        message: `ai-platform-environments has no registry.json at ${SETTINGS}`
+      })
+    })
+
+    test('reads the files without writing any, for a check before a commit', async () => {
+      filesAt(SETTINGS, { environments: [entry('infradev')] })
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent({ environments: [entry('infradev')] }))
+      const { registry, files } = await readEnvironmentsConfig(
+        createOctokit(),
+        {
+          owner: OWNER,
+          environments: ['infradev'],
+          ref: SETTINGS,
+          compose: true
+        }
       )
+
+      expect(registry.environments[0].name).toBe('infradev')
+      expect([...files.keys()].sort()).toEqual([
+        'environments/infradev/platform.tfvars.json',
+        'global.tfvars.json',
+        'registry.json'
+      ])
     })
   })
 })

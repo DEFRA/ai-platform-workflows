@@ -594,9 +594,10 @@ describe('resolveApply', () => {
 
       await expect(
         resolveApply(pinned({ AIP_ENVIRONMENT: 'infradev' }))
-      ).rejects.toThrow(
-        `registry.json at ${SETTINGS_SHA} has no entry for infradev`
-      )
+      ).rejects.toMatchObject({
+        outcome: 'checks-failed',
+        message: `ai-platform-environments registry.json at ${SETTINGS_SHA} has no entry for infradev`
+      })
     })
 
     test('names the other settings of a pin that changes them, never main', async () => {

@@ -96,25 +96,46 @@ function environmentsRepo() {
 }
 
 // Schema 2 pins read at the commit they name, with the registry composed from
-// main (read once more).
-function environmentsAt(settings, { registryAtCommit = registry() } = {}) {
+// main (read once more). A schema 2 pin being written is read at its own
+// settings before anything is committed, and again at the settings of the pin
+// in force, so each read is mocked `times`. `missing` leaves out the entry of
+// the environment in the commit's registry, or one of its parameter files.
+function environmentsAt(
+  settings,
+  { registryAtCommit = registry(), times = 1, missing = null } = {}
+) {
   nock(API)
     .get(`${ENVIRONMENTS}/contents/registry.json`)
     .query({ ref: 'main' })
+    .times(times)
     .reply(200, fileContent(registry()))
   nock(API)
     .get(`${ENVIRONMENTS}/contents/registry.json`)
     .query({ ref: settings })
-    .reply(200, fileContent(registryAtCommit))
+    .times(times)
+    .reply(
+      200,
+      fileContent(
+        missing === 'entry'
+          ? registry([registryEntry({ name: 'sandbox' })])
+          : registryAtCommit
+      )
+    )
 
-  for (const path of [
-    'global.tfvars.json',
-    'environments%2Finfradev%2Fplatform.tfvars.json'
+  for (const [name, path] of [
+    ['global', 'global.tfvars.json'],
+    ['tfvars', 'environments%2Finfradev%2Fplatform.tfvars.json']
   ]) {
-    nock(API)
+    const request = nock(API)
       .get(`${ENVIRONMENTS}/contents/${path}`)
       .query({ ref: settings })
-      .reply(200, fileContent(`{"at":"${settings}"}\n`))
+      .times(times)
+
+    if (missing === name) {
+      request.reply(404, { message: 'Not Found' })
+    } else {
+      request.reply(200, fileContent(`{"at":"${settings}"}\n`))
+    }
   }
 }
 
@@ -416,7 +437,7 @@ describe('prepareSubmit', () => {
         firstPin()
         settingsCompare(status)
         releaseSchema({ enum: [1, 2] })
-        environmentsAt(SETTINGS_SHA)
+        environmentsAt(SETTINGS_SHA, { times: 2 })
 
         await expect(prepareSubmit(byApp())).resolves.toMatchObject({
           kind: 'pins',
@@ -436,6 +457,7 @@ describe('prepareSubmit', () => {
         .reply(200, fileContent(pinSchema2({ settings: OTHER })))
       settingsCompare('ahead')
       releaseSchema({ enum: [1, 2] })
+      environmentsAt(SETTINGS_SHA)
       environmentsAt(OTHER)
 
       await prepareSubmit(byApp())
@@ -453,6 +475,7 @@ describe('prepareSubmit', () => {
       settingsCompare('ahead')
       releaseSchema({ enum: [1, 2] })
       environmentsAt(SETTINGS_SHA, {
+        times: 2,
         registryAtCommit: registry([
           registryEntry({
             writers: ['removed[bot]'],
@@ -512,6 +535,88 @@ describe('prepareSubmit', () => {
         )
       }
     )
+
+    test.each(
+      [
+        [
+          'entra',
+          { AIP_REQUESTED_BY: PERSON },
+          BY_APP,
+          { requestedBy: PERSON }
+        ],
+        [
+          'app',
+          { AIP_REQUESTED_BY: 'app:ai-platform-orchestrator' },
+          BY_APP,
+          {}
+        ],
+        [
+          'github',
+          { AIP_OPERATION_ID_INPUT: '', AIP_OPERATION_ID: '' },
+          BY_ENGINEER,
+          { requestedBy: 'github:583231', operationId: 'hand-4242' }
+        ]
+      ].flatMap((writer) =>
+        [
+          ['entry', 'registry.json at SETTINGS has no entry for infradev'],
+          [
+            'global',
+            'ai-platform-environments has no global.tfvars.json at SETTINGS'
+          ],
+          [
+            'tfvars',
+            'ai-platform-environments has no environments/infradev/platform.tfvars.json at SETTINGS'
+          ]
+        ].map(([missing, message]) => [...writer, missing, message])
+      )
+    )(
+      'refuses settings from a %s writer that lack the environment (%s), as checks-failed, before anything is committed',
+      async (_writer, env, run, document, missing, message) => {
+        history([], DEPLOYMENTS, PIN_PATH)
+        settingsCompare('ahead')
+        releaseSchema({ enum: [1, 2] })
+        environmentsAt(SETTINGS_SHA, { missing })
+
+        const error = await prepareSubmit(
+          commandInput(
+            {
+              env: submission({
+                AIP_PATH: PIN_PATH,
+                AIP_DOCUMENT: JSON.stringify(pinSchema2(document)),
+                ...FIRST,
+                ...env
+              })
+            },
+            { repo: 'ai-platform-deployments', ...run }
+          )
+        ).catch((thrown) => thrown)
+
+        // An OutcomeError, so the refusal event is sent and is not retryable.
+        expect(error).toMatchObject({
+          outcome: 'checks-failed',
+          message: expect.stringContaining(
+            message.replace('SETTINGS', SETTINGS_SHA)
+          )
+        })
+        expect(exportedVariables()).not.toHaveProperty('AIP_RELEASE')
+        expect(exportedVariables()).not.toHaveProperty('AIP_DOCUMENT_FILE')
+      }
+    )
+
+    test('reads the new settings even when the pin in force names others that are complete', async () => {
+      history([], DEPLOYMENTS, PIN_PATH)
+      nock(API)
+        .get(`${DEPLOYMENTS}/contents/environments%2Finfradev%2Fplatform.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent(pinSchema2({ settings: '7'.repeat(40) })))
+      settingsCompare('ahead')
+      releaseSchema({ enum: [1, 2] })
+      environmentsAt(SETTINGS_SHA, { missing: 'tfvars' })
+
+      await expect(prepareSubmit(byApp())).rejects.toMatchObject({
+        outcome: 'checks-failed'
+      })
+    })
 
     test.each([
       ['behind main', 'behind'],

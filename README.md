@@ -69,7 +69,9 @@ there reaches an environment only when its pin moves:
 check and with nothing committed: `settings-not-on-main` (the comparison of `settings` with `main` of
 `ai-platform-environments` is not `ahead` or `identical`, or the commit is unknown) and `release-before-settings-pin`
 (the named release's `schemas/pin.schema.json` has no `schemaVersion` rule that accepts 2, or no such file). Both
-are sent as `checks-failed` with that `failureReason.code` and `retryable: false`. A GitHub read that fails commits
+are sent as `checks-failed` with that `failureReason.code` and `retryable: false`. A schema 2 pin whose settings have
+no registry entry or no parameter file for the environment is refused as a plain `checks-failed` before anything is
+committed, so an apply can always read what a committed pin names. A GitHub read that fails commits
 nothing and fails the run without a refusal event, so the reconciler dispatches it again. The ledger rules
 (`previousSettings`, no schema 1 pin over a schema 2 pin) are `aip-checks`', run as the other pin rules.
 

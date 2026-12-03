@@ -683,7 +683,10 @@ describe('prepareSubmit', () => {
 
     test.each([
       ['compare of the settings', 'compare'],
-      ['read of the release schema', 'schema']
+      ['read of the release schema', 'schema'],
+      ['read of registry.json at the new settings', 'registry'],
+      ['read of global.tfvars.json at the new settings', 'global'],
+      ['read of platform.tfvars.json at the new settings', 'tfvars']
     ])(
       'commits nothing and fails retryably when GitHub fails the %s',
       async (_what, which) => {
@@ -695,10 +698,43 @@ describe('prepareSubmit', () => {
             .reply(502, { message: 'Bad Gateway' })
         } else {
           settingsCompare('ahead')
-          nock(API)
-            .get(`${INFRA}/contents/schemas%2Fpin.schema.json`)
-            .query({ ref: 'v0.4.0' })
-            .reply(502, { message: 'Bad Gateway' })
+
+          if (which === 'schema') {
+            nock(API)
+              .get(`${INFRA}/contents/schemas%2Fpin.schema.json`)
+              .query({ ref: 'v0.4.0' })
+              .reply(502, { message: 'Bad Gateway' })
+          } else {
+            // The parameters are read in this order: registry at the commit,
+            // registry at main, global, the environment's file. The one that
+            // fails is a read that did not happen, not a file that is missing.
+            releaseSchema({ enum: [1, 2] })
+            const files = {
+              registry: 'registry.json',
+              global: 'global.tfvars.json',
+              tfvars: 'environments%2Finfradev%2Fplatform.tfvars.json'
+            }
+            nock(API)
+              .get(`${ENVIRONMENTS}/contents/registry.json`)
+              .query({ ref: 'main' })
+              .optionally()
+              .reply(200, fileContent(registry()))
+            for (const [name, path] of Object.entries(files)) {
+              const request = nock(API)
+                .get(`${ENVIRONMENTS}/contents/${path}`)
+                .query({ ref: SETTINGS_SHA })
+                .optionally()
+
+              if (name === which) {
+                request.reply(502, { message: 'Bad Gateway' })
+              } else {
+                request.reply(
+                  200,
+                  fileContent(name === 'registry' ? registry() : '{}\n')
+                )
+              }
+            }
+          }
         }
 
         // Not an OutcomeError: no refusal event is sent, so the operation is
@@ -707,7 +743,9 @@ describe('prepareSubmit', () => {
 
         expect(error).toMatchObject({ status: 502 })
         expect(error).not.toHaveProperty('outcome')
+        // Nothing was staged for a commit either.
         expect(exportedVariables()).not.toHaveProperty('AIP_RELEASE')
+        expect(exportedVariables()).not.toHaveProperty('AIP_DOCUMENT_FILE')
       }
     )
 

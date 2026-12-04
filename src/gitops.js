@@ -1,7 +1,17 @@
-import { gitopsRepo, headOfMain, readJson, verifyRelease } from './github.js'
+import {
+  findTagCommit,
+  gitopsRepo,
+  headOfMain,
+  isOnMain,
+  readEnvironmentsConfig,
+  readJson,
+  verifyRelease
+} from './github.js'
 import { OutcomeError } from './outcome.js'
 
 const ENVIRONMENT_NAME = /^[a-z][a-z0-9]{1,15}$/
+const COMMIT_SHA = /^[0-9a-f]{40}$/
+const RELEASE_TAG = /^v\d+\.\d+\.\d+$/
 const KINDS = {
   'ai-platform-tenants': 'tenants',
   'ai-platform-deployments': 'pins'
@@ -142,11 +152,109 @@ function createSettingsReader(app, owner) {
   }
 }
 
+/**
+ * The first refusal of a schema 2 pin's settings, decided from the pin alone:
+ * `settings` must be a release tag and `settingsSha` a commit SHA, checked
+ * before either becomes part of a request.
+ *
+ * @param {{settings: unknown, settingsSha: unknown}} pin - The schema 2 pin.
+ * @throws {OutcomeError} `checks-failed` when either is malformed.
+ */
+function refuseMalformedSettings({ settings, settingsSha }) {
+  if (!RELEASE_TAG.test(settings ?? '')) {
+    throw new OutcomeError(
+      'checks-failed',
+      'settings must be a release tag vX.Y.Z'
+    )
+  }
+
+  if (!COMMIT_SHA.test(settingsSha ?? '')) {
+    throw new OutcomeError(
+      'checks-failed',
+      'settingsSha must be a lowercase 40-character commit SHA'
+    )
+  }
+}
+
+/**
+ * The refusals of a schema 2 pin's settings that need ai-platform-environments,
+ * in this order: `settings` must be a tag of it (`settings-not-found`), an
+ * annotated tag followed to its commit; that commit must be the pin's
+ * `settingsSha` (`settings-sha-mismatch`), so a tag moved since the pin was
+ * chosen is refused; and `settingsSha` must be a commit on main
+ * (`settings-not-on-main`). A read that fails is raised as it is, so an outage
+ * is never a refusal.
+ *
+ * @param {object} app - App client that can read ai-platform-environments.
+ * @param {string} owner - Organisation of the GitOps repositories.
+ * @param {{settings: string, settingsSha: string}} pin - The schema 2 pin,
+ *   already checked by `refuseMalformedSettings`.
+ * @returns {Promise<void>} Resolves when the settings are a published release.
+ */
+async function refuseUnpublishedSettings(
+  app,
+  owner,
+  { settings, settingsSha }
+) {
+  const environments = gitopsRepo(owner, 'environments')
+  const tagged = await findTagCommit(app, { ...environments, tag: settings })
+
+  if (tagged === null) {
+    throw new OutcomeError(
+      'settings-not-found',
+      `settings ${settings} is not a tag of ai-platform-environments`
+    )
+  }
+
+  if (tagged !== settingsSha) {
+    throw new OutcomeError(
+      'settings-sha-mismatch',
+      `settings ${settings} is ${tagged} in ai-platform-environments, not the pinned settingsSha ${settingsSha}`
+    )
+  }
+
+  if (!(await isOnMain(app, { ...environments, sha: settingsSha }))) {
+    throw new OutcomeError(
+      'settings-not-on-main',
+      `settings ${settings} (${settingsSha}) is not a commit on main of ai-platform-environments`
+    )
+  }
+}
+
+/**
+ * The settings must hold the environment's registry entry and parameter files,
+ * or the pin would be committed and every apply, later submit and validation
+ * of the environment would fail on it with nothing to retry. A missing entry
+ * or file is a `checks-failed` refusal; a read that fails is raised as it is.
+ *
+ * @param {object} app - App client that can read ai-platform-environments.
+ * @param {string} owner - Organisation of the GitOps repositories.
+ * @param {string} environment - Registry entry name, already checked.
+ * @param {string} settingsSha - The commit the pin's settings are read at.
+ * @returns {Promise<void>} Resolves when the environment can be read there.
+ */
+async function refuseSettingsWithoutEnvironment(
+  app,
+  owner,
+  environment,
+  settingsSha
+) {
+  await readEnvironmentsConfig(app, {
+    owner,
+    environments: [environment],
+    ref: settingsSha,
+    compose: true
+  })
+}
+
 export {
   createSettingsReader,
   environmentName,
   kindOf,
   OutcomeError,
   pinnedRelease,
-  pinPath
+  pinPath,
+  refuseMalformedSettings,
+  refuseSettingsWithoutEnvironment,
+  refuseUnpublishedSettings
 }

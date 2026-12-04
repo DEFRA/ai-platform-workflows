@@ -5,6 +5,7 @@ import nock from 'nock'
 
 import { prepareValidation } from '../../src/validate.js'
 import {
+  comparison,
   fileContent,
   gitRef,
   pullRequest,
@@ -13,6 +14,7 @@ import {
 } from '../fixtures/github-api.js'
 import {
   INFRA_SHA,
+  OTHER_SETTINGS_TAG,
   pin,
   pinSchema2,
   registry,
@@ -77,8 +79,8 @@ function environmentsRepo() {
 }
 
 // A schema 2 pin reads at the commit it names, with the registry composed from
-// main.
-function environmentsAt(settings) {
+// main. `missing` leaves out the environment's parameter file at the commit.
+function environmentsAt(settings, { missing = null } = {}) {
   for (const ref of ['main', settings]) {
     nock(API)
       .get(`${ENVIRONMENTS}/contents/registry.json`)
@@ -90,15 +92,74 @@ function environmentsAt(settings) {
     'global.tfvars.json',
     'environments%2Finfradev%2Fplatform.tfvars.json'
   ]) {
-    nock(API)
+    const request = nock(API)
       .get(`${ENVIRONMENTS}/contents/${path}`)
       .query({ ref: settings })
-      .reply(200, fileContent(`{"at":"${settings}"}\n`))
+
+    if (path === missing) {
+      request.reply(404, { message: 'Not Found' })
+    } else {
+      request.reply(200, fileContent(`{"at":"${settings}"}\n`))
+    }
   }
 }
 
 function tagResolves() {
   nock(API).get(`${INFRA}/git/ref/tags%2Fv0.4.0`).reply(200, gitRef(INFRA_SHA))
+}
+
+// The settings a pin change proposes: a release tag of ai-platform-environments
+// that is not the one the environment runs at.
+const NEW_SETTINGS_SHA = '7'.repeat(40)
+const NEW_PIN = pinSchema2({
+  settings: OTHER_SETTINGS_TAG,
+  settingsSha: NEW_SETTINGS_SHA
+})
+
+function newSettingsTag(sha = NEW_SETTINGS_SHA) {
+  return nock(API)
+    .get(`${ENVIRONMENTS}/git/ref/tags%2F${OTHER_SETTINGS_TAG}`)
+    .reply(200, gitRef(sha))
+}
+
+function newSettingsCompare(status) {
+  return nock(API)
+    .get(`${ENVIRONMENTS}/compare/${NEW_SETTINGS_SHA}...main`)
+    .query(true)
+    .reply(status === 404 ? 404 : 200, comparison({ status }))
+}
+
+// The pin the pull request proposes at its head, and the pin in force at its base.
+function pinChange({ head = NEW_PIN, base = pinSchema2() } = {}) {
+  changedFiles(DEPLOYMENTS, [
+    pullRequestFile('environments/infradev/platform.json')
+  ])
+  nock(API)
+    .get(`${DEPLOYMENTS}/contents/${PIN}`)
+    .query({ ref: HEAD })
+    .reply(200, fileContent(head))
+
+  const baseRead = nock(API)
+    .get(`${DEPLOYMENTS}/contents/${PIN}`)
+    .query({ ref: SHA })
+
+  if (base === null) {
+    baseRead.reply(404, { message: 'Not Found' })
+  } else {
+    baseRead.reply(200, fileContent(base))
+  }
+
+  tagResolves()
+  reviews(DEPLOYMENTS, [])
+}
+
+function validatePinChange() {
+  return prepareValidation(
+    input(
+      pullRequest({ head: { ref: 'engineer/pin', sha: HEAD } }),
+      'ai-platform-deployments'
+    )
+  )
 }
 
 describe('prepareValidation', () => {
@@ -157,40 +218,190 @@ describe('prepareValidation', () => {
     ).toBe(`{"at":"${SETTINGS_SHA}"}\n`)
   })
 
-  test('validates a pin change at the settings of the pin it replaces', async () => {
-    changedFiles(DEPLOYMENTS, [
-      pullRequestFile('environments/infradev/platform.json')
-    ])
-    nock(API)
-      .get(`${DEPLOYMENTS}/contents/${PIN}`)
-      .query({ ref: HEAD })
-      .reply(
-        200,
-        fileContent(
-          pinSchema2({ settings: 'v0.1.0', settingsSha: '7'.repeat(40) })
-        )
-      )
-    nock(API)
-      .get(`${DEPLOYMENTS}/contents/${PIN}`)
-      .query({ ref: SHA })
-      .reply(200, fileContent(pinSchema2()))
-    tagResolves()
-    reviews(DEPLOYMENTS, [])
-    environmentsAt(SETTINGS_SHA)
+  describe('a pin change that proposes schema 2 settings', () => {
+    test('validates at the settings of the pin it replaces, once the proposed settings are proved', async () => {
+      pinChange()
+      newSettingsTag()
+      newSettingsCompare('ahead')
+      // The proposed settings are read first (proved complete), then the
+      // settings of the pin in force, which the checks run on.
+      environmentsAt(NEW_SETTINGS_SHA)
+      environmentsAt(SETTINGS_SHA)
 
-    await prepareValidation(
-      input(
-        pullRequest({ head: { ref: 'engineer/pin', sha: HEAD } }),
-        'ai-platform-deployments'
-      )
+      await expect(validatePinChange()).resolves.toEqual({
+        environment: 'infradev',
+        release: 'v0.4.0'
+      })
+
+      expect(
+        readFileSync(
+          join(process.env.RUNNER_TEMP, 'config', 'global.tfvars.json'),
+          'utf8'
+        )
+      ).toBe(`{"at":"${SETTINGS_SHA}"}\n`)
+      expect(nock.isDone()).toBe(true)
+    })
+
+    test('proves the settings of an environment’s first pin too', async () => {
+      pinChange({ base: null })
+      newSettingsTag('8'.repeat(40))
+
+      await expect(validatePinChange()).rejects.toMatchObject({
+        outcome: 'checks-failed',
+        message: expect.stringContaining('not the pinned settingsSha')
+      })
+    })
+
+    // The refusals submit makes, as one refusal of the checks.
+    test.each([
+      [
+        'a settings tag that does not exist',
+        () =>
+          nock(API)
+            .get(`${ENVIRONMENTS}/git/ref/tags%2F${OTHER_SETTINGS_TAG}`)
+            .reply(404, { message: 'Not Found' }),
+        `settings ${OTHER_SETTINGS_TAG} is not a tag of ai-platform-environments`
+      ],
+      [
+        'a settings tag that names another commit than the pin does',
+        () => newSettingsTag('8'.repeat(40)),
+        `settings ${OTHER_SETTINGS_TAG} is ${'8'.repeat(40)} in ai-platform-environments, not the pinned settingsSha ${NEW_SETTINGS_SHA}`
+      ],
+      [
+        'a settings commit on a branch',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('diverged')
+        },
+        `settings ${OTHER_SETTINGS_TAG} (${NEW_SETTINGS_SHA}) is not a commit on main of ai-platform-environments`
+      ],
+      [
+        'a settings commit that is behind main',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('behind')
+        },
+        'is not a commit on main of ai-platform-environments'
+      ],
+      [
+        'settings with no parameters for the environment',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('ahead')
+          environmentsAt(NEW_SETTINGS_SHA, {
+            missing: 'environments%2Finfradev%2Fplatform.tfvars.json'
+          })
+        },
+        `ai-platform-environments has no environments/infradev/platform.tfvars.json at ${NEW_SETTINGS_SHA}`
+      ]
+    ])(
+      'is refused as checks-failed for %s, before anything is exported',
+      async (_why, arrange, message) => {
+        pinChange()
+        arrange()
+
+        await expect(validatePinChange()).rejects.toMatchObject({
+          outcome: 'checks-failed',
+          message: expect.stringContaining(message)
+        })
+        expect(exportedVariables()).not.toHaveProperty('AIP_RELEASE')
+      }
     )
 
-    expect(
-      readFileSync(
-        join(process.env.RUNNER_TEMP, 'config', 'global.tfvars.json'),
-        'utf8'
-      )
-    ).toBe(`{"at":"${SETTINGS_SHA}"}\n`)
+    test.each([
+      [
+        'settings that are not a release tag',
+        { settings: 'main' },
+        'settings must be a release tag vX.Y.Z'
+      ],
+      [
+        'a settingsSha that is not a commit SHA',
+        { settingsSha: 'main' },
+        'settingsSha must be a lowercase 40-character commit SHA'
+      ]
+    ])(
+      'is refused as checks-failed for %s, before it asks GitHub anything',
+      async (_why, overrides, message) => {
+        pinChange({ head: pinSchema2(overrides) })
+
+        await expect(validatePinChange()).rejects.toMatchObject({
+          outcome: 'checks-failed',
+          message
+        })
+      }
+    )
+
+    test.each([
+      [
+        'tag',
+        () =>
+          nock(API)
+            .get(`${ENVIRONMENTS}/git/ref/tags%2F${OTHER_SETTINGS_TAG}`)
+            .reply(502, { message: 'Bad Gateway' })
+      ],
+      [
+        'comparison with main',
+        () => {
+          newSettingsTag()
+          nock(API)
+            .get(`${ENVIRONMENTS}/compare/${NEW_SETTINGS_SHA}...main`)
+            .query(true)
+            .reply(502, { message: 'Bad Gateway' })
+        }
+      ],
+      [
+        'parameter read',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('ahead')
+          nock(API)
+            .get(`${ENVIRONMENTS}/contents/registry.json`)
+            .query({ ref: NEW_SETTINGS_SHA })
+            .reply(502, { message: 'Bad Gateway' })
+        }
+      ]
+    ])(
+      'is not refused when GitHub fails the %s: the outage is raised so the check can run again',
+      async (_what, arrange) => {
+        pinChange()
+        arrange()
+
+        const error = await validatePinChange().catch((thrown) => thrown)
+
+        expect(error).toMatchObject({ status: 502 })
+        expect(error.outcome).toBeUndefined()
+      }
+    )
+
+    test('is not proved again when the pull request does not change the pin', async () => {
+      changedFiles(DEPLOYMENTS, [
+        pullRequestFile('environments/infradev/notes.json')
+      ])
+      nock(API)
+        .get(`${DEPLOYMENTS}/contents/${PIN}`)
+        .query({ ref: HEAD })
+        .reply(200, fileContent(NEW_PIN))
+      nock(API)
+        .get(`${DEPLOYMENTS}/contents/${PIN}`)
+        .query({ ref: SHA })
+        .reply(200, fileContent(pinSchema2()))
+      tagResolves()
+      reviews(DEPLOYMENTS, [])
+      environmentsAt(SETTINGS_SHA)
+
+      await expect(validatePinChange()).resolves.toMatchObject({
+        environment: 'infradev'
+      })
+    })
+  })
+
+  test('validates a pin change that names no settings (schema 1) without proving any', async () => {
+    pinChange({ head: pin(), base: pin() })
+    environmentsRepo()
+
+    await expect(validatePinChange()).resolves.toMatchObject({
+      environment: 'infradev'
+    })
   })
 
   test('validates a pin change at the release the environment runs now', async () => {

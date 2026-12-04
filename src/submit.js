@@ -4,10 +4,6 @@ import { basename, join } from 'node:path'
 
 import {
   configDir,
-  findTagCommit,
-  gitopsRepo,
-  isOnMain,
-  readEnvironmentsConfig,
   releaseAcceptsSchema,
   writeEnvironmentsConfig,
   writeSummary
@@ -17,12 +13,14 @@ import {
   environmentName,
   kindOf,
   OutcomeError,
-  pinnedRelease
+  pinnedRelease,
+  refuseMalformedSettings,
+  refuseSettingsWithoutEnvironment,
+  refuseUnpublishedSettings
 } from './gitops.js'
 import { heldBack } from './pause.js'
 
 const ACTIONS = new Set(['write', 'remove', 'revert'])
-const COMMIT_SHA = /^[0-9a-f]{40}$/
 const RELEASE_TAG = /^v\d+\.\d+\.\d+$/
 const OPERATION_ID = /^[a-z0-9][a-z0-9-]{7,63}$/
 const TRACE_PARENT = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/
@@ -176,19 +174,7 @@ async function refuseUnsafeSettingsPin(
   { settings, settingsSha, release }
 ) {
   // Pattern-checked before any of them becomes part of a request.
-  if (!RELEASE_TAG.test(settings ?? '')) {
-    throw new OutcomeError(
-      'checks-failed',
-      'settings must be a release tag vX.Y.Z'
-    )
-  }
-
-  if (!COMMIT_SHA.test(settingsSha ?? '')) {
-    throw new OutcomeError(
-      'checks-failed',
-      'settingsSha must be a lowercase 40-character commit SHA'
-    )
-  }
+  refuseMalformedSettings({ settings, settingsSha })
 
   if (!RELEASE_TAG.test(release ?? '')) {
     throw new OutcomeError(
@@ -197,29 +183,7 @@ async function refuseUnsafeSettingsPin(
     )
   }
 
-  const environments = gitopsRepo(owner, 'environments')
-  const tagged = await findTagCommit(app, { ...environments, tag: settings })
-
-  if (tagged === null) {
-    throw new OutcomeError(
-      'settings-not-found',
-      `settings ${settings} is not a tag of ai-platform-environments`
-    )
-  }
-
-  if (tagged !== settingsSha) {
-    throw new OutcomeError(
-      'settings-sha-mismatch',
-      `settings ${settings} is ${tagged} in ai-platform-environments, not the pinned settingsSha ${settingsSha}`
-    )
-  }
-
-  if (!(await isOnMain(app, { ...environments, sha: settingsSha }))) {
-    throw new OutcomeError(
-      'settings-not-on-main',
-      `settings ${settings} (${settingsSha}) is not a commit on main of ai-platform-environments`
-    )
-  }
+  await refuseUnpublishedSettings(app, owner, { settings, settingsSha })
 
   if (!(await releaseAcceptsSchema(app, owner, release, 2))) {
     throw new OutcomeError(
@@ -228,16 +192,8 @@ async function refuseUnsafeSettingsPin(
     )
   }
 
-  // The new pin's own settings must hold what the environment needs, or the
-  // pin would be committed and every apply, later submit and validation of the
-  // environment would fail on it with nothing to retry. A missing registry
-  // entry or parameter file is a checks-failed refusal (never retryable).
-  await readEnvironmentsConfig(app, {
-    owner,
-    environments: [environment],
-    ref: settingsSha,
-    compose: true
-  })
+  // The new pin's own settings must hold what the environment needs.
+  await refuseSettingsWithoutEnvironment(app, owner, environment, settingsSha)
 }
 
 /**

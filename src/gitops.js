@@ -5,6 +5,7 @@ import {
   isOnMain,
   readEnvironmentsConfig,
   readJson,
+  releaseAcceptsSchema,
   verifyRelease
 } from './github.js'
 import { OutcomeError } from './outcome.js'
@@ -222,6 +223,44 @@ async function refuseUnpublishedSettings(
 }
 
 /**
+ * A schema 2 pin's target release must be a tag: a SHA release is not one the
+ * pin schema can be read from.
+ *
+ * @param {{release: unknown}} pin - The schema 2 pin.
+ * @throws {OutcomeError} `checks-failed` when the release is not a tag vX.Y.Z.
+ */
+function refuseMalformedRelease({ release }) {
+  if (!RELEASE_TAG.test(release ?? '')) {
+    throw new OutcomeError(
+      'checks-failed',
+      'release must be a tag vX.Y.Z at schema 2'
+    )
+  }
+}
+
+/**
+ * The release a schema 2 pin targets must have a pin schema that accepts
+ * schema 2 (`release-before-settings-pin`), because the checks that validate
+ * the pin run at that release and an apply of the pin is read by it. A release
+ * with no pin schema, no such tag, or a rule that cannot be read does not; a
+ * read that fails is raised as it is.
+ *
+ * @param {object} app - App client that can read ai-platform-infra.
+ * @param {string} owner - Organisation of the GitOps repositories.
+ * @param {{release: string}} pin - The schema 2 pin, already checked by
+ *   `refuseMalformedRelease`.
+ * @returns {Promise<void>} Resolves when the release accepts schema 2.
+ */
+async function refuseReleaseBeforeSettingsPin(app, owner, { release }) {
+  if (!(await releaseAcceptsSchema(app, owner, release, 2))) {
+    throw new OutcomeError(
+      'release-before-settings-pin',
+      `ai-platform-infra ${release} has no pin schema that accepts schema 2; choose a release that does`
+    )
+  }
+}
+
+/**
  * The settings must hold the environment's registry entry and parameter files,
  * or the pin would be committed and every apply, later submit and validation
  * of the environment would fail on it with nothing to retry. A missing entry
@@ -254,7 +293,9 @@ export {
   OutcomeError,
   pinnedRelease,
   pinPath,
+  refuseMalformedRelease,
   refuseMalformedSettings,
+  refuseReleaseBeforeSettingsPin,
   refuseSettingsWithoutEnvironment,
   refuseUnpublishedSettings
 }

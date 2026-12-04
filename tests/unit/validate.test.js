@@ -108,6 +108,20 @@ function tagResolves() {
   nock(API).get(`${INFRA}/git/ref/tags%2Fv0.4.0`).reply(200, gitRef(INFRA_SHA))
 }
 
+// The pin schema of a release of ai-platform-infra, as `releaseAcceptsSchema`
+// reads it; a null rule is a release with no pin schema.
+function releaseSchema(rule, release = 'v0.4.0') {
+  return nock(API)
+    .get(`${INFRA}/contents/schemas%2Fpin.schema.json`)
+    .query({ ref: release })
+    .reply(
+      rule === null ? 404 : 200,
+      rule === null
+        ? { message: 'Not Found' }
+        : fileContent({ properties: { schemaVersion: rule } })
+    )
+}
+
 // The settings a pin change proposes: a release tag of ai-platform-environments
 // that is not the one the environment runs at.
 const NEW_SETTINGS_SHA = '7'.repeat(40)
@@ -223,6 +237,7 @@ describe('prepareValidation', () => {
       pinChange()
       newSettingsTag()
       newSettingsCompare('ahead')
+      releaseSchema({ enum: [1, 2] })
       // The proposed settings are read first (proved complete), then the
       // settings of the pin in force, which the checks run on.
       environmentsAt(NEW_SETTINGS_SHA)
@@ -288,11 +303,39 @@ describe('prepareValidation', () => {
         () => {
           newSettingsTag()
           newSettingsCompare('ahead')
+          releaseSchema({ enum: [1, 2] })
           environmentsAt(NEW_SETTINGS_SHA, {
             missing: 'environments%2Finfradev%2Fplatform.tfvars.json'
           })
         },
         `ai-platform-environments has no environments/infradev/platform.tfvars.json at ${NEW_SETTINGS_SHA}`
+      ],
+      [
+        'a target release before schema 2',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('ahead')
+          releaseSchema({ const: 1 })
+        },
+        'ai-platform-infra v0.4.0 has no pin schema that accepts schema 2; choose a release that does'
+      ],
+      [
+        'a target release with no pin schema',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('ahead')
+          releaseSchema(null)
+        },
+        'ai-platform-infra v0.4.0 has no pin schema that accepts schema 2; choose a release that does'
+      ],
+      [
+        'a target release whose version rule cannot be read',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('ahead')
+          releaseSchema({ oneOf: [{ const: 2 }] })
+        },
+        'ai-platform-infra v0.4.0 has no pin schema that accepts schema 2; choose a release that does'
       ]
     ])(
       'is refused as checks-failed for %s, before anything is exported',
@@ -318,6 +361,11 @@ describe('prepareValidation', () => {
         'a settingsSha that is not a commit SHA',
         { settingsSha: 'main' },
         'settingsSha must be a lowercase 40-character commit SHA'
+      ],
+      [
+        'a release that is not a tag',
+        { release: 'c'.repeat(40), sha: 'c'.repeat(40) },
+        'release must be a tag vX.Y.Z at schema 2'
       ]
     ])(
       'is refused as checks-failed for %s, before it asks GitHub anything',
@@ -350,10 +398,22 @@ describe('prepareValidation', () => {
         }
       ],
       [
+        'target release schema read',
+        () => {
+          newSettingsTag()
+          newSettingsCompare('ahead')
+          nock(API)
+            .get(`${INFRA}/contents/schemas%2Fpin.schema.json`)
+            .query({ ref: 'v0.4.0' })
+            .reply(502, { message: 'Bad Gateway' })
+        }
+      ],
+      [
         'parameter read',
         () => {
           newSettingsTag()
           newSettingsCompare('ahead')
+          releaseSchema({ enum: [1, 2] })
           nock(API)
             .get(`${ENVIRONMENTS}/contents/registry.json`)
             .query({ ref: NEW_SETTINGS_SHA })
@@ -372,6 +432,19 @@ describe('prepareValidation', () => {
         expect(error.outcome).toBeUndefined()
       }
     )
+
+    test('reads the release the pin proposes, not the one the environment runs at', async () => {
+      pinChange({ head: pinSchema2({ ...NEW_PIN, release: 'v0.5.0' }) })
+      newSettingsTag()
+      newSettingsCompare('ahead')
+      releaseSchema({ const: 1 }, 'v0.5.0')
+
+      await expect(validatePinChange()).rejects.toMatchObject({
+        outcome: 'checks-failed',
+        message:
+          'ai-platform-infra v0.5.0 has no pin schema that accepts schema 2; choose a release that does'
+      })
+    })
 
     test('is not proved again when the pull request does not change the pin', async () => {
       changedFiles(DEPLOYMENTS, [

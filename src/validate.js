@@ -10,7 +10,9 @@ import {
   OutcomeError,
   pinnedRelease,
   pinPath,
+  refuseMalformedRelease,
   refuseMalformedSettings,
+  refuseReleaseBeforeSettingsPin,
   refuseSettingsWithoutEnvironment,
   refuseUnpublishedSettings
 } from './gitops.js'
@@ -70,25 +72,29 @@ async function approversOfHead(github, context, pull) {
 }
 
 /**
- * Proves the settings a pull request's pin proposes the way `submit` proves
- * them before it writes a pin (the settings are a published release: a tag
- * that names the pinned commit, on main; and they hold the environment's
- * parameters), so a pin that merges here can always be applied and built on.
- * The checks run at the pin in force (its settings are the validation
- * context), so these are the only look at the proposed ones. A refusal is
- * `checks-failed`; a read that fails is raised as it is, so an outage is
- * retried, never reported as a refusal.
+ * Proves the pin a pull request proposes the way `submit` proves it before it
+ * writes a pin: the settings are a published release (a tag that names the
+ * pinned commit, on main) that holds the environment's parameters, and the
+ * target release has a pin schema that accepts schema 2, so a pin that merges
+ * here can always be applied and built on. The checks run at the pin in force
+ * (its settings and release are the validation context), so these are the only
+ * look at the proposed ones. A refusal is `checks-failed`; a read that fails
+ * is raised as it is, so an outage is retried, never reported as a refusal.
  *
- * @param {object} app - App client that can read ai-platform-environments.
+ * @param {object} app - App client that can read ai-platform-environments
+ *   and ai-platform-infra.
  * @param {string} owner - Organisation of the GitOps repositories.
  * @param {string} environment - Registry entry name.
- * @param {{settings: string, settingsSha: string}} pin - The pin at the head.
- * @returns {Promise<void>} Resolves when the proposed settings are safe.
+ * @param {{settings: string, settingsSha: string, release: string}} pin - The
+ *   pin at the head.
+ * @returns {Promise<void>} Resolves when the proposed pin is safe.
  */
-async function proveProposedSettings(app, owner, environment, pin) {
+async function proveProposedPin(app, owner, environment, pin) {
   try {
     refuseMalformedSettings(pin)
+    refuseMalformedRelease(pin)
     await refuseUnpublishedSettings(app, owner, pin)
+    await refuseReleaseBeforeSettingsPin(app, owner, pin)
     await refuseSettingsWithoutEnvironment(
       app,
       owner,
@@ -112,7 +118,7 @@ async function proveProposedSettings(app, owner, environment, pin) {
  * pin), and exports AIP_KIND, AIP_ENVIRONMENT, AIP_RELEASE, AIP_SHA, AIP_BASE_SHA,
  * AIP_HEAD_SHA, AIP_AUTHOR, AIP_LABELS and AIP_APPROVERS. A pull request that
  * changes a platform pin to schema 2 also has its proposed settings proved
- * (`proveProposedSettings`).
+ * (`proveProposedPin`).
  *
  * A pull request that changes nothing under environments/ (a change to
  * `.github/`, the README) has no environment to validate: it passes once
@@ -186,7 +192,7 @@ async function prepareValidation({ github, app, context, core, env }) {
     headPin?.schemaVersion === 2 &&
     files.some((file) => file.filename === pinFile)
   ) {
-    await proveProposedSettings(app, context.repo.owner, environment, headPin)
+    await proveProposedPin(app, context.repo.owner, environment, headPin)
   }
 
   const { release, sha } = pinned

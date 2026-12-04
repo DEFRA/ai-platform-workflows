@@ -2,26 +2,22 @@ import { spawnSync } from 'node:child_process'
 import { writeFile } from 'node:fs/promises'
 import { basename, join } from 'node:path'
 
-import {
-  configDir,
-  releaseAcceptsSchema,
-  writeEnvironmentsConfig,
-  writeSummary
-} from './github.js'
+import { configDir, writeEnvironmentsConfig, writeSummary } from './github.js'
 import {
   createSettingsReader,
   environmentName,
   kindOf,
   OutcomeError,
   pinnedRelease,
+  refuseMalformedRelease,
   refuseMalformedSettings,
+  refuseReleaseBeforeSettingsPin,
   refuseSettingsWithoutEnvironment,
   refuseUnpublishedSettings
 } from './gitops.js'
 import { heldBack } from './pause.js'
 
 const ACTIONS = new Set(['write', 'remove', 'revert'])
-const RELEASE_TAG = /^v\d+\.\d+\.\d+$/
 const OPERATION_ID = /^[a-z0-9][a-z0-9-]{7,63}$/
 const TRACE_PARENT = /^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$/
 const CDP_REQUEST_ID = /^[A-Za-z0-9._:-]{1,128}$/
@@ -175,22 +171,9 @@ async function refuseUnsafeSettingsPin(
 ) {
   // Pattern-checked before any of them becomes part of a request.
   refuseMalformedSettings({ settings, settingsSha })
-
-  if (!RELEASE_TAG.test(release ?? '')) {
-    throw new OutcomeError(
-      'checks-failed',
-      'release must be a tag vX.Y.Z at schema 2'
-    )
-  }
-
+  refuseMalformedRelease({ release })
   await refuseUnpublishedSettings(app, owner, { settings, settingsSha })
-
-  if (!(await releaseAcceptsSchema(app, owner, release, 2))) {
-    throw new OutcomeError(
-      'release-before-settings-pin',
-      `ai-platform-infra ${release} has no pin schema that accepts schema 2; choose a release that does`
-    )
-  }
+  await refuseReleaseBeforeSettingsPin(app, owner, { release })
 
   // The new pin's own settings must hold what the environment needs.
   await refuseSettingsWithoutEnvironment(app, owner, environment, settingsSha)

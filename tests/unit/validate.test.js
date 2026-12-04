@@ -164,7 +164,12 @@ describe('prepareValidation', () => {
     nock(API)
       .get(`${DEPLOYMENTS}/contents/${PIN}`)
       .query({ ref: HEAD })
-      .reply(200, fileContent(pinSchema2({ settings: '7'.repeat(40) })))
+      .reply(
+        200,
+        fileContent(
+          pinSchema2({ settings: 'v0.1.0', settingsSha: '7'.repeat(40) })
+        )
+      )
     nock(API)
       .get(`${DEPLOYMENTS}/contents/${PIN}`)
       .query({ ref: SHA })

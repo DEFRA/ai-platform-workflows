@@ -12,7 +12,8 @@ import {
   INFRA_SHA,
   pin,
   pinSchema2,
-  SETTINGS_SHA
+  SETTINGS_SHA,
+  SETTINGS_TAG
 } from '../fixtures/gitops-documents.js'
 import { API, createContext, createOctokit, OWNER } from '../helpers/github.js'
 
@@ -30,7 +31,8 @@ const AT_SCHEMA_1 = {
   release: 'v0.4.0',
   sha: INFRA_SHA,
   schemaVersion: 1,
-  settings: null
+  settings: null,
+  settingsSha: null
 }
 
 describe('environmentName', () => {
@@ -118,7 +120,7 @@ describe('pinnedRelease', () => {
     ).resolves.toEqual(AT_SCHEMA_1)
   })
 
-  test('names the settings of a schema 2 pin', async () => {
+  test('names the settings release of a schema 2 pin, its tag and its commit', async () => {
     nock(API)
       .get(`${DEPLOYMENTS}/contents/${PIN}`)
       .query({ ref: 'main' })
@@ -137,8 +139,12 @@ describe('pinnedRelease', () => {
       release: 'v0.4.0',
       sha: INFRA_SHA,
       schemaVersion: 2,
-      settings: SETTINGS_SHA
+      settings: SETTINGS_TAG,
+      settingsSha: SETTINGS_SHA
     })
+    // Only the infra release's tag was read: the settings tag is never
+    // resolved outside submit.
+    expect(nock.pendingMocks()).toEqual([])
   })
 
   test('names the settings of the pin being written, when it is the first', async () => {
@@ -155,7 +161,11 @@ describe('pinnedRelease', () => {
         ref: 'main',
         fallback: pinSchema2()
       })
-    ).resolves.toMatchObject({ schemaVersion: 2, settings: SETTINGS_SHA })
+    ).resolves.toMatchObject({
+      schemaVersion: 2,
+      settings: SETTINGS_TAG,
+      settingsSha: SETTINGS_SHA
+    })
   })
 
   test('treats a pin with no schemaVersion as schema 1, with no settings', async () => {
@@ -174,7 +184,11 @@ describe('pinnedRelease', () => {
         kind: 'tenants',
         environment: 'infradev'
       })
-    ).resolves.toMatchObject({ schemaVersion: 1, settings: null })
+    ).resolves.toMatchObject({
+      schemaVersion: 1,
+      settings: null,
+      settingsSha: null
+    })
   })
 
   test('refuses an environment with no pin yet', async () => {
@@ -202,11 +216,15 @@ describe('createSettingsReader', () => {
       .reply(200, gitRef(MAIN))
   }
 
-  test('reads a schema 2 pin at its settings, composing the registry, and asks GitHub nothing', async () => {
+  test('reads a schema 2 pin at its settingsSha, composing the registry, and asks GitHub nothing (the tag is never resolved)', async () => {
     const read = createSettingsReader(createOctokit('app'), OWNER)
 
     await expect(
-      read({ schemaVersion: 2, settings: SETTINGS_SHA })
+      read({
+        schemaVersion: 2,
+        settings: SETTINGS_TAG,
+        settingsSha: SETTINGS_SHA
+      })
     ).resolves.toEqual({ ref: SETTINGS_SHA, compose: true })
     expect(nock.pendingMocks()).toEqual([])
   })
@@ -215,7 +233,9 @@ describe('createSettingsReader', () => {
     const asked = headOfEnvironments()
     const read = createSettingsReader(createOctokit('app'), OWNER)
 
-    await expect(read({ schemaVersion: 1, settings: null })).resolves.toEqual({
+    await expect(
+      read({ schemaVersion: 1, settings: null, settingsSha: null })
+    ).resolves.toEqual({
       ref: MAIN,
       compose: false
     })
@@ -225,9 +245,10 @@ describe('createSettingsReader', () => {
   test('resolves main once for every schema 1 pin it reads, so they all read the same commit', async () => {
     headOfEnvironments()
     const read = createSettingsReader(createOctokit('app'), OWNER)
+    const schema1 = { schemaVersion: 1, settings: null, settingsSha: null }
 
-    const first = await read({ schemaVersion: 1, settings: null })
-    const second = await read({ schemaVersion: 1, settings: null })
+    const first = await read(schema1)
+    const second = await read(schema1)
 
     expect(second).toEqual(first)
     expect(nock.pendingMocks()).toEqual([])
@@ -235,8 +256,13 @@ describe('createSettingsReader', () => {
 
   test('does not resolve main for a reader that only meets schema 2 pins', async () => {
     const read = createSettingsReader(createOctokit('app'), OWNER)
+    const schema2 = {
+      schemaVersion: 2,
+      settings: SETTINGS_TAG,
+      settingsSha: SETTINGS_SHA
+    }
 
-    await read({ schemaVersion: 2, settings: SETTINGS_SHA })
-    await read({ schemaVersion: 2, settings: SETTINGS_SHA })
+    await read(schema2)
+    await read(schema2)
   })
 })

@@ -65,8 +65,11 @@ function pinPath(environment) {
  * @param {string} [input.ref] - Where to read a pin in this repository.
  * @param {object | null} [input.fallback] - The pin being added.
  * @returns {Promise<{release: string, sha: string, schemaVersion: number,
- *   settings: string | null}>} The verified release, and what the pin names
- *   of the settings its parameters are read at (none at schema 1).
+ *   settings: string | null, settingsSha: string | null}>} The verified
+ *   release, and what the pin names of the settings its parameters are read
+ *   at: the settings release tag and the commit it was pinned at (both null
+ *   at schema 1). The tag is not resolved here; only `submit` does, when a
+ *   pin is written, and an apply reads at the commit.
  */
 async function pinnedRelease({
   github,
@@ -105,29 +108,32 @@ async function pinnedRelease({
     sha: pin.sha,
     // Schema 1 names no settings; its parameters are read at main.
     schemaVersion: pin.schemaVersion ?? 1,
-    settings: pin.settings ?? null
+    settings: pin.settings ?? null,
+    settingsSha: pin.settingsSha ?? null
   }
 }
 
 /**
  * How to read the environments' parameters for a pin: a schema 2 pin names
- * its settings commit, and the registry is composed from it (`cdp` and
- * `entra` at the commit, everything else at main). A schema 1 pin has none,
- * so everything is read at the one commit main of ai-platform-environments
- * is at; that commit is resolved on the first schema 1 pin the reader meets
- * and reused, so every copy of one run reads the same files.
+ * its settings release and the commit it was pinned at (`settingsSha`), and
+ * the registry is composed from that commit (`cdp` and `entra` at the commit,
+ * everything else at main). The tag is never resolved here, so a moved tag
+ * changes nothing that is applied. A schema 1 pin has none, so everything is
+ * read at the one commit main of ai-platform-environments is at; that commit
+ * is resolved on the first schema 1 pin the reader meets and reused, so every
+ * copy of one run reads the same files.
  *
  * @param {object} app - App client that can read ai-platform-environments.
  * @param {string} owner - Organisation of the GitOps repositories.
- * @returns {(pin: {schemaVersion: number, settings: string | null}) =>
+ * @returns {(pin: {schemaVersion: number, settingsSha: string | null}) =>
  *   Promise<{ref: string, compose: boolean}>} The reader.
  */
 function createSettingsReader(app, owner) {
   let main
 
-  return async ({ schemaVersion, settings }) => {
+  return async ({ schemaVersion, settingsSha }) => {
     if (schemaVersion === 2) {
-      return { ref: settings, compose: true }
+      return { ref: settingsSha, compose: true }
     }
 
     main ??= headOfMain(app, gitopsRepo(owner, 'environments'))

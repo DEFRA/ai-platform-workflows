@@ -4,6 +4,7 @@ import { basename, join } from 'node:path'
 
 import {
   configDir,
+  findTagCommit,
   gitopsRepo,
   isOnMain,
   readEnvironmentsConfig,
@@ -139,33 +140,53 @@ function parsedDocument(env) {
 /**
  * The refusals of a schema 2 pin that need a read outside the state
  * repository, for every writer (a person at the Portal, the release, an
- * engineer by hand): its `settings` must be a commit on main of
- * ai-platform-environments, its `release` must be one whose own pin
- * schema accepts schema 2, because the checks that validate the pin run at
- * the release, and the settings must hold the environment's registry entry and
- * parameter files, so an apply of the pin can read them. The ledger rules
- * (`previousSettings`, no schema 1 over schema 2)
- * are the checks', which `desired-state.sh` runs next. A read that fails is
- * raised as it is, so nothing is committed and the run fails retryably (no
- * refusal event is sent; the reconciler dispatches it again).
+ * engineer by hand), in this order and before anything is committed:
+ *
+ * 1. the patterns: `settings` a release tag, `settingsSha` a commit SHA,
+ *    `release` a tag;
+ * 2. `settings` must be a tag of ai-platform-environments
+ *    (`settings-not-found`), an annotated tag followed to its commit;
+ * 3. that commit must be the pin's `settingsSha` (`settings-sha-mismatch`),
+ *    so a tag moved since the pin was chosen is refused;
+ * 4. `settingsSha` must be a commit on main (`settings-not-on-main`);
+ * 5. `release` must be one whose own pin schema accepts schema 2
+ *    (`release-before-settings-pin`), because the checks that validate the pin
+ *    run at the release;
+ * 6. the settings must hold the environment's registry entry and parameter
+ *    files, so an apply of the pin can read them (`checks-failed`).
+ *
+ * The ledger rules (`previousSettings`, `settingsSha` kept with an unchanged
+ * `settings`, no schema 1 over schema 2) are the checks', which
+ * `desired-state.sh` runs next. A read that fails is raised as it is, so
+ * nothing is committed and the run fails retryably (no refusal event is sent;
+ * the reconciler dispatches it again). The tag is read only here: applies and
+ * validations read at `settingsSha`.
  *
  * @param {object} app - App client that can read the GitOps repositories.
  * @param {string} owner - Organisation of the GitOps repositories.
  * @param {string} environment - Registry entry name, already checked.
- * @param {{settings: unknown, release: unknown}} document - The schema 2 pin.
+ * @param {{settings: unknown, settingsSha: unknown, release: unknown}} document
+ *   The schema 2 pin.
  * @returns {Promise<void>} Resolves when the pin may go on to the checks.
  */
 async function refuseUnsafeSettingsPin(
   app,
   owner,
   environment,
-  { settings, release }
+  { settings, settingsSha, release }
 ) {
-  // Pattern-checked before either becomes part of a request.
-  if (!COMMIT_SHA.test(settings ?? '')) {
+  // Pattern-checked before any of them becomes part of a request.
+  if (!RELEASE_TAG.test(settings ?? '')) {
     throw new OutcomeError(
       'checks-failed',
-      'settings must be a lowercase 40-character commit SHA'
+      'settings must be a release tag vX.Y.Z'
+    )
+  }
+
+  if (!COMMIT_SHA.test(settingsSha ?? '')) {
+    throw new OutcomeError(
+      'checks-failed',
+      'settingsSha must be a lowercase 40-character commit SHA'
     )
   }
 
@@ -176,15 +197,27 @@ async function refuseUnsafeSettingsPin(
     )
   }
 
-  if (
-    !(await isOnMain(app, {
-      ...gitopsRepo(owner, 'environments'),
-      sha: settings
-    }))
-  ) {
+  const environments = gitopsRepo(owner, 'environments')
+  const tagged = await findTagCommit(app, { ...environments, tag: settings })
+
+  if (tagged === null) {
+    throw new OutcomeError(
+      'settings-not-found',
+      `settings ${settings} is not a tag of ai-platform-environments`
+    )
+  }
+
+  if (tagged !== settingsSha) {
+    throw new OutcomeError(
+      'settings-sha-mismatch',
+      `settings ${settings} is ${tagged} in ai-platform-environments, not the pinned settingsSha ${settingsSha}`
+    )
+  }
+
+  if (!(await isOnMain(app, { ...environments, sha: settingsSha }))) {
     throw new OutcomeError(
       'settings-not-on-main',
-      `settings ${settings} is not a commit on main of ai-platform-environments`
+      `settings ${settings} (${settingsSha}) is not a commit on main of ai-platform-environments`
     )
   }
 
@@ -202,7 +235,7 @@ async function refuseUnsafeSettingsPin(
   await readEnvironmentsConfig(app, {
     owner,
     environments: [environment],
-    ref: settings,
+    ref: settingsSha,
     compose: true
   })
 }
@@ -311,10 +344,11 @@ async function commitOf(github, { owner, repo }, path, operationId) {
  * the environment is paused, reports an operation that already committed
  * (`existing`, exporting AIP_OUTCOME), and otherwise resolves the release the
  * change is validated at and copies the environment's parameters to
- * AIP_CONFIG, read at the settings the pin in force names (schema 2) or at
- * one resolved commit of main (schema 1). A schema 2 pin is refused first, for
- * every writer, with `settings-not-on-main` or `release-before-settings-pin`
- * (the codes of its `checks-failed` event). Nothing is written to Git.
+ * AIP_CONFIG, read at the commit the pin in force names (`settingsSha`, schema
+ * 2) or at one resolved commit of main (schema 1). A schema 2 pin is refused
+ * first, for every writer, with `settings-not-found`, `settings-sha-mismatch`,
+ * `settings-not-on-main` or `release-before-settings-pin` (the codes of its
+ * `checks-failed` event), in that order. Nothing is written to Git.
  * Exports AIP_KIND, AIP_OPERATION_ID,
  * AIP_REQUESTER, AIP_RELEASE, AIP_SHA and AIP_DOCUMENT_FILE.
  *

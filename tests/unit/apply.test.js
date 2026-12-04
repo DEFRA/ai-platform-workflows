@@ -21,11 +21,13 @@ import {
 import {
   INFRA_SHA,
   OTHER_SETTINGS_SHA,
+  OTHER_SETTINGS_TAG,
   pin,
   pinSchema2,
   registry,
   registryEntry,
-  SETTINGS_SHA
+  SETTINGS_SHA,
+  SETTINGS_TAG
 } from '../fixtures/gitops-documents.js'
 import {
   API,
@@ -118,7 +120,9 @@ const INFRADEV_LEG = {
   team_registrations: true,
   release: 'v0.4.0',
   sha: INFRA_SHA,
-  settings: ENV_MAIN
+  // A schema 1 pin names no settings release; its files are read at main.
+  settings: null,
+  settingsSha: ENV_MAIN
 }
 
 describe('runnerFor', () => {
@@ -308,7 +312,7 @@ describe('resolveApply', () => {
         'sandbox'
       ])
       // Both schema 1 pins read the one commit main was resolved to, once.
-      expect(matrix.map((leg) => leg.settings)).toEqual([ENV_MAIN, ENV_MAIN])
+      expect(matrix.map((leg) => leg.settingsSha)).toEqual([ENV_MAIN, ENV_MAIN])
     })
 
     test('refuses all with an environment, because they say different things', async () => {
@@ -453,7 +457,7 @@ describe('resolveApply', () => {
         .reply(200, fileContent(registry(entries)))
     }
 
-    test('copies the parameters at the commit, with no read of main for them, and names it as the leg settings', async () => {
+    test('copies the parameters at the commit, with no read of main for them and no read of the tag, and names both as the leg settings', async () => {
       headOfMain(DEPLOYMENTS)
       registryOnMain([registryEntry()])
       filesAt(SETTINGS_SHA, 'infradev')
@@ -463,7 +467,9 @@ describe('resolveApply', () => {
         pinned({ AIP_ENVIRONMENT: 'infradev' })
       )
 
-      expect(matrix).toEqual([{ ...INFRADEV_LEG, settings: SETTINGS_SHA }])
+      expect(matrix).toEqual([
+        { ...INFRADEV_LEG, settings: SETTINGS_TAG, settingsSha: SETTINGS_SHA }
+      ])
       expect(
         JSON.parse(
           readFileSync(
@@ -506,7 +512,8 @@ describe('resolveApply', () => {
             runner: '{"group":"aip-dev"}',
             entra_enabled: false,
             team_registrations: false,
-            settings: SETTINGS_SHA
+            settings: SETTINGS_TAG,
+            settingsSha: SETTINGS_SHA
           }
         ]
       })
@@ -539,9 +546,11 @@ describe('resolveApply', () => {
 
       const { matrix } = await resolveApply(pinned({ AIP_ALL: 'true' }))
 
-      expect(matrix.map((leg) => [leg.environment, leg.settings])).toEqual([
-        ['infradev', SETTINGS_SHA],
-        ['sandbox', ENV_MAIN]
+      expect(
+        matrix.map((leg) => [leg.environment, leg.settings, leg.settingsSha])
+      ).toEqual([
+        ['infradev', SETTINGS_TAG, SETTINGS_SHA],
+        ['sandbox', null, ENV_MAIN]
       ])
       expect(
         JSON.parse(
@@ -581,7 +590,9 @@ describe('resolveApply', () => {
             { repo: 'ai-platform-tenants', eventName: 'workflow_dispatch' }
           )
         )
-      ).resolves.toMatchObject({ matrix: [{ settings: SETTINGS_SHA }] })
+      ).resolves.toMatchObject({
+        matrix: [{ settings: SETTINGS_TAG, settingsSha: SETTINGS_SHA }]
+      })
     })
 
     test('refuses a commit whose registry has no entry for the environment', async () => {
@@ -600,7 +611,7 @@ describe('resolveApply', () => {
       })
     })
 
-    test('names the other settings of a pin that changes them, never main', async () => {
+    test('names the other settings release of a pin that changes them, never main', async () => {
       headOfMain(DEPLOYMENTS)
       registryOnMain([registryEntry()])
       filesAt(OTHER_SETTINGS_SHA, 'infradev')
@@ -608,15 +619,18 @@ describe('resolveApply', () => {
         DEPLOYMENTS,
         SHA,
         pinSchema2({
-          settings: OTHER_SETTINGS_SHA,
-          previousSettings: SETTINGS_SHA
+          settings: OTHER_SETTINGS_TAG,
+          settingsSha: OTHER_SETTINGS_SHA,
+          previousSettings: SETTINGS_TAG
         })
       )
 
       await expect(
         resolveApply(pinned({ AIP_ENVIRONMENT: 'infradev' }))
       ).resolves.toMatchObject({
-        matrix: [{ settings: OTHER_SETTINGS_SHA }]
+        matrix: [
+          { settings: OTHER_SETTINGS_TAG, settingsSha: OTHER_SETTINGS_SHA }
+        ]
       })
     })
   })

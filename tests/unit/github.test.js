@@ -7,6 +7,7 @@ import {
   changedPaths,
   configDir,
   dispatchWorkflow,
+  findTagCommit,
   folderExists,
   includesCommit,
   isOnMain,
@@ -310,6 +311,51 @@ describe('tagCommit', () => {
         tag: 'v0.4.0'
       })
     ).resolves.toBe('c'.repeat(40))
+  })
+})
+
+describe('findTagCommit', () => {
+  const tag = { owner: OWNER, repo: 'ai-platform-environments', tag: 'v0.2.0' }
+
+  test('is the commit a lightweight tag points to', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(200, gitRef('c'.repeat(40)))
+
+    await expect(findTagCommit(createOctokit(), tag)).resolves.toBe(
+      'c'.repeat(40)
+    )
+  })
+
+  test('follows an annotated tag to its commit', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(200, gitRef('d'.repeat(40), 'tag'))
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/tags/${'d'.repeat(40)}`)
+      .reply(200, annotatedTag('c'.repeat(40)))
+
+    await expect(findTagCommit(createOctokit(), tag)).resolves.toBe(
+      'c'.repeat(40)
+    )
+  })
+
+  test('is null for a tag GitHub has no ref for', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(404, { message: 'Not Found' })
+
+    await expect(findTagCommit(createOctokit(), tag)).resolves.toBeNull()
+  })
+
+  test('raises any other failure, so a refusal is never decided on a read that did not happen', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(502, { message: 'Bad Gateway' })
+
+    await expect(findTagCommit(createOctokit(), tag)).rejects.toMatchObject({
+      status: 502
+    })
   })
 })
 

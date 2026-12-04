@@ -276,6 +276,19 @@ async function tagCommit(octokit, { owner, repo, tag }) {
 }
 
 /**
+ * The commit a tag points to, or null when the repository has no such tag.
+ * Any other failure is raised, so a refusal is never decided on a read that
+ * did not happen.
+ *
+ * @param {object} octokit - Client that can read the repository.
+ * @param {{owner: string, repo: string, tag: string}} tag
+ * @returns {Promise<string | null>} The commit SHA, or null for no such tag.
+ */
+function findTagCommit(octokit, tag) {
+  return unless404(tagCommit(octokit, tag))
+}
+
+/**
  * Proves a pin's release is the commit it names in ai-platform-infra: a tag
  * must resolve to the SHA, and a SHA pin repeats the SHA as its release.
  *
@@ -563,6 +576,7 @@ export {
   changedPaths,
   configDir,
   dispatchWorkflow,
+  findTagCommit,
   folderExists,
   gitopsRepo,
   headOfMain,

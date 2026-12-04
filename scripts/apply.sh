@@ -18,7 +18,8 @@
 # ai-platform-environments) and the setup action's ai-platform-infra.
 # In: AIP_STATE, AIP_ENVIRONMENT, AIP_RELEASE, AIP_ENTRA_ENABLED (platform),
 #     AIP_TEAM_REGISTRATIONS (tenants), AIP_BASE,
-#     AIP_INFRA, AIP_CHECKS, AIP_CONFIG, AIP_SETTINGS (report), AIP_OUTCOME
+#     AIP_INFRA, AIP_CHECKS, AIP_CONFIG, AIP_SETTINGS and AIP_SETTINGS_SHA
+#     (report), AIP_OUTCOME
 #     (report), the break-glass
 #     AIP_BREAK_GLASS, AIP_ALLOW_DESTROY and AIP_FORCE_UNLOCK, and ARM_*.
 # Out: entra_deletes in GITHUB_OUTPUT (plan), how many Entra objects the plan
@@ -206,12 +207,15 @@ build_report() {
     mv "$report_file.tmp" "$report_file"
   fi
 
-  # The commit of ai-platform-environments this run read its parameters at:
-  # the pin's settings, or for a schema 1 pin the one main commit resolved
-  # (resolve-apply). Added here, not by aip-checks, so it works at every
-  # release; a report without it predates the field.
-  if [[ -n "${AIP_SETTINGS:-}" ]]; then
-    jq --arg settings "$AIP_SETTINGS" '.settings = $settings' "$report_file" > "$report_file.tmp"
+  # The settings this run read its parameters at: the release of
+  # ai-platform-environments the pin names (null for a schema 1 pin) and the
+  # commit they were read at (the pin's settingsSha, or for a schema 1 pin the
+  # one main commit resolved by resolve-apply). Added here, not by aip-checks,
+  # so it works at every release; a report without them predates the fields.
+  if [[ -n "${AIP_SETTINGS_SHA:-}" ]]; then
+    jq --arg settings "${AIP_SETTINGS:-}" --arg sha "$AIP_SETTINGS_SHA" \
+      '.settings = (if $settings == "" then null else $settings end) | .settingsSha = $sha' \
+      "$report_file" > "$report_file.tmp"
     mv "$report_file.tmp" "$report_file"
   fi
 }

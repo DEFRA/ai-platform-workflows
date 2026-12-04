@@ -145,7 +145,7 @@ async function legFor({
   // entry the leg runs on is the one written there.
   const read = await readSettings({
     schemaVersion: pin.schemaVersion ?? 1,
-    settings: pin.settings ?? null
+    settingsSha: pin.settingsSha ?? null
   })
   const registry = await writeEnvironmentsConfig(app, {
     owner,
@@ -170,16 +170,21 @@ async function legFor({
       configured.entra.enabled && configured.entra.teamRegistrations !== false,
     release: pin.release,
     sha: pin.sha,
-    settings: read.ref
+    // The settings release the pin names (null at schema 1) and the commit
+    // its parameters were read at, for the run report.
+    settings: pin.settings ?? null,
+    settingsSha: read.ref
   }
 }
 
 /**
  * resolve-apply: which environments this run applies, as the apply matrix,
  * with each one's parameters copied to `AIP_CONFIG/{environment}` for its
- * apply job, read at the settings its platform pin names (a schema 2 pin) or
- * at the one commit main of ai-platform-environments is at (a schema 1 pin);
- * the leg's `settings` is that commit. A run whose
+ * apply job, read at the commit its platform pin names (`settingsSha`, a
+ * schema 2 pin) or at the one commit main of ai-platform-environments is at
+ * (a schema 1 pin); the leg's `settingsSha` is that commit and its `settings`
+ * the pin's settings release tag (null at schema 1), which is never resolved
+ * here. A run whose
  * commit is no longer the head of main applies nothing (R1); the run for the
  * head does. A dispatch applies the environment it names; a push applies
  * every environment whose folder changed since its last successful apply,

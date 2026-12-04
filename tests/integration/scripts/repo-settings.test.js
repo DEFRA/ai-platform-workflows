@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs'
+import { readdirSync, readFileSync } from 'node:fs'
 import { join, relative } from 'node:path'
 
 import { createWorkspace, SCRIPTS } from '../../helpers/scripts.js'
@@ -52,6 +52,27 @@ function template(name) {
   return JSON.parse(
     readFileSync(join(SCRIPTS, 'setup', 'rulesets', `${name}.json`), 'utf8')
   )
+}
+
+// A copy of scripts/setup in the workspace, with the manifest or the script
+// changed; returns the script's path relative to scripts/, as run() takes it.
+function setupCopy({ manifest, script } = {}) {
+  const read = (...parts) =>
+    readFileSync(join(SCRIPTS, 'setup', ...parts), 'utf8')
+
+  workspace.write(
+    'setup/repositories.json',
+    manifest ?? read('repositories.json')
+  )
+  for (const name of readdirSync(join(SCRIPTS, 'setup', 'rulesets'))) {
+    workspace.write(`setup/rulesets/${name}`, read('rulesets', name))
+  }
+  workspace.write('setup/repo-settings.sh', script ?? read('repo-settings.sh'))
+
+  return relative(
+    SCRIPTS,
+    join(workspace.dir, 'setup', 'repo-settings.sh')
+  ).replaceAll('\\', '/')
 }
 
 describe('repo-settings.sh', () => {
@@ -442,9 +463,17 @@ describe('the ruleset bodies the script sends', () => {
   })
 
   test('give a human repository that releases nothing no bypass actor', () => {
+    const manifest = JSON.parse(
+      readFileSync(join(SCRIPTS, 'setup', 'repositories.json'), 'utf8')
+    )
+    delete manifest.repositories['ai-platform-environments'].releaseTags
+    const script = setupCopy({ manifest: JSON.stringify(manifest) })
+
     expect(
-      run(['--environments', 'infradev', '--repos', 'ai-platform-environments'])
-        .status
+      run(
+        ['--environments', 'infradev', '--repos', 'ai-platform-environments'],
+        script
+      ).status
     ).toBe(0)
 
     const [main] = bodies().filter((body) => body.name === 'aip-human-main')
@@ -461,6 +490,132 @@ describe('the ruleset bodies the script sends', () => {
       )
     ).toBe(false)
   })
+})
+
+describe('ai-platform-environments, whose settings are released (D16, D17)', () => {
+  const ENVIRONMENTS = 'ai-platform-environments'
+  const APP_ACTOR = (mode) => ({
+    actor_id: 5059913,
+    actor_type: 'Integration',
+    bypass_mode: mode
+  })
+
+  test('the manifest says it releases, as infra and workflows do', () => {
+    const { repositories } = JSON.parse(
+      readFileSync(join(SCRIPTS, 'setup', 'repositories.json'), 'utf8')
+    )
+
+    expect(repositories[ENVIRONMENTS].kind).toBe('human')
+    expect(repositories[ENVIRONMENTS].releaseTags).toBe(true)
+    expect(repositories[ENVIRONMENTS].checks).toEqual([
+      'validate-environments / validate'
+    ])
+  })
+
+  test('a dry run sends the main, release-tag and release-branch rulesets and writes nothing', () => {
+    const result = run([
+      '--environments',
+      'infradev',
+      '--repos',
+      ENVIRONMENTS,
+      '--dry-run'
+    ])
+
+    expect(result.status).toBe(0)
+    expect(writes()).toEqual([])
+    for (const name of [
+      'aip-human-main',
+      'aip-release-tags',
+      'aip-release-branch'
+    ]) {
+      expect(result.stdout).toContain(
+        `${ENVIRONMENTS}: ruleset ${name} created`
+      )
+    }
+    expect(result.stdout).toContain(
+      `dry-run: gh api -X POST repos/DEFRA/${ENVIRONMENTS}/rulesets --input -`
+    )
+  })
+
+  test('the App merges release pull requests, and alone writes v* tags and the release branch', () => {
+    expect(
+      run(['--environments', 'infradev', '--repos', ENVIRONMENTS]).status
+    ).toBe(0)
+
+    const byName = (name) => bodies().find((body) => body.name === name)
+    expect(byName('aip-human-main').bypass_actors).toEqual([
+      APP_ACTOR('pull_request')
+    ])
+    expect(
+      byName('aip-human-main').rules.find(
+        (rule) => rule.type === 'required_status_checks'
+      ).parameters.required_status_checks
+    ).toEqual([
+      { context: 'validate-environments / validate', integration_id: 15368 }
+    ])
+    expect(byName('aip-release-tags').target).toBe('tag')
+    expect(byName('aip-release-tags').conditions.ref_name.include).toEqual([
+      'refs/tags/v*'
+    ])
+    expect(byName('aip-release-tags').bypass_actors).toEqual([
+      APP_ACTOR('always')
+    ])
+    expect(byName('aip-release-branch').conditions.ref_name.include).toEqual([
+      'refs/heads/release-please--*'
+    ])
+    expect(byName('aip-release-branch').bypass_actors).toEqual([
+      APP_ACTOR('always')
+    ])
+  })
+
+  test('squash only with auto-merge, which release-please needs for its pull request', () => {
+    expect(
+      run(['--environments', 'infradev', '--repos', ENVIRONMENTS]).status
+    ).toBe(0)
+
+    expect(writes()).toContainEqual(
+      expect.stringMatching(
+        new RegExp(
+          `^gh api -X PATCH repos/DEFRA/${ENVIRONMENTS} -F allow_auto_merge=true -F allow_squash_merge=true -F allow_merge_commit=false -F allow_rebase_merge=false`
+        )
+      )
+    )
+  })
+
+  test.each([
+    [
+      'the pull-request bypass on main',
+      'aip-human-main',
+      '\\"actor_type\\": \\"Integration\\", \\"bypass_mode\\": \\"pull_request\\"',
+      '\\"actor_type\\": \\"Team\\", \\"bypass_mode\\": \\"pull_request\\"'
+    ],
+    [
+      'the tag and branch bypass',
+      'aip-release-branch',
+      '\\"actor_type\\": \\"Integration\\", \\"bypass_mode\\": \\"always\\"',
+      '\\"actor_type\\": \\"Team\\", \\"bypass_mode\\": \\"always\\"'
+    ]
+  ])(
+    'still stops before any write when %s would name a team',
+    (_, ruleset, from, to) => {
+      const source = readFileSync(join(SCRIPTS, SCRIPT), 'utf8')
+      expect(source).toContain(from)
+      const script = setupCopy({ script: source.replaceAll(from, to) })
+
+      const result = run(
+        ['--environments', 'infradev', '--repos', ENVIRONMENTS],
+        script
+      )
+
+      expect(result.status).toBe(1)
+      expect(result.stdout).toContain(
+        `::error::${ENVIRONMENTS}: ${ruleset} would let someone other than the named Apps bypass it; stopping before any write`
+      )
+      expect(
+        writes().filter((line) => line.includes('/rulesets'))
+      ).toHaveLength(ruleset === 'aip-human-main' ? 0 : 1)
+    }
+  )
 })
 
 describe('AIP_PAUSED', () => {

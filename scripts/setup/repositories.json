@@ -23,7 +23,8 @@
     },
     "ai-platform-environments": {
       "kind": "human",
-      "checks": ["validate-environments / validate"]
+      "checks": ["validate-environments / validate"],
+      "releaseTags": true
     }
   },
   "legacyEnvironments": [

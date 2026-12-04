@@ -51,4 +51,38 @@ function pin(overrides = {}) {
   }
 }
 
-export { INFRA_SHA, pin, registry, registryEntry }
+const SETTINGS_SHA = '5'.repeat(40)
+const OTHER_SETTINGS_SHA = '6'.repeat(40)
+// The release tags of ai-platform-environments those commits carry.
+const SETTINGS_TAG = 'v0.2.0'
+const OTHER_SETTINGS_TAG = 'v0.1.0'
+
+/**
+ * A schema 2 pin: schema 1's fields plus the settings release of
+ * ai-platform-environments it is applied at (its tag and the commit the tag
+ * names), and the tag of the one it replaces.
+ *
+ * @param {object} [overrides] - Fields to replace.
+ * @returns {object} The pin.
+ */
+function pinSchema2(overrides = {}) {
+  return pin({
+    schemaVersion: 2,
+    settings: SETTINGS_TAG,
+    settingsSha: SETTINGS_SHA,
+    previousSettings: null,
+    ...overrides
+  })
+}
+
+export {
+  INFRA_SHA,
+  OTHER_SETTINGS_SHA,
+  OTHER_SETTINGS_TAG,
+  pin,
+  pinSchema2,
+  registry,
+  registryEntry,
+  SETTINGS_SHA,
+  SETTINGS_TAG
+}

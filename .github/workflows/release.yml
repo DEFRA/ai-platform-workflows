@@ -3,7 +3,8 @@ name: Release
 # release-please with the GitHub App's token, because a tag created with
 # GITHUB_TOKEN starts no workflow. ai-platform-workflows: moves the major tag
 # to the release. ai-platform-infra: submits a pin of the release for every
-# registry entry with autoPin (D9).
+# registry entry with autoPin (D9). ai-platform-environments: makes the
+# settings release only (a pin of it is a later change).
 
 on:
   workflow_call:
@@ -13,7 +14,7 @@ on:
         required: true
     inputs:
       kind:
-        description: infra or workflows.
+        description: infra, workflows or environments (a settings release; it only releases, nothing is pinned or moved).
         type: string
         required: true
 

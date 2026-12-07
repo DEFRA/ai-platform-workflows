@@ -462,17 +462,25 @@ function composeRegistry(onMain, atCommit, environments, ref) {
   }
 }
 
-// A file or entry the commit does not have is a permanent fault of that
-// commit, not a read that failed, so it is a refusal (checks-failed), which
-// nothing retries. A read that fails (GitHub down) is raised as it is.
-async function readEnvironmentsFile(octokit, repository, path, ref) {
+// A missing file in schema 2 settings is a permanent fault of that commit.
+// Schema 1 keeps the previous plain-error behavior so the operation retries.
+async function readEnvironmentsFile(
+  octokit,
+  repository,
+  path,
+  ref,
+  terminalMissing
+) {
   const text = await readFile(octokit, { ...repository, path, ref })
 
   if (text === null) {
-    throw new OutcomeError(
-      'checks-failed',
-      `ai-platform-environments has no ${path}${ref === 'main' ? '' : ` at ${ref}`}`
-    )
+    const message = `ai-platform-environments has no ${path}${ref === 'main' ? '' : ` at ${ref}`}`
+
+    if (terminalMissing) {
+      throw new OutcomeError('checks-failed', message)
+    }
+
+    throw new Error(message)
   }
 
   return text
@@ -485,8 +493,8 @@ async function readEnvironmentsFile(octokit, repository, path, ref) {
  * commit main was resolved to for a schema 1 pin, so every file comes from the
  * same place. With `compose` the registry is main's, with the `cdp` and
  * `entra` of each environment taken from the commit (a pin names the settings
- * of those two, nothing else of the registry). A missing registry entry or
- * file is a `checks-failed` refusal.
+ * of those two, nothing else of the registry). A missing file at schema 2
+ * settings is a `checks-failed` refusal.
  *
  * @param {object} octokit - Client that can read ai-platform-environments.
  * @param {object} input - What to read, and from where.
@@ -513,7 +521,8 @@ async function readEnvironmentsConfig(
     octokit,
     repository,
     'registry.json',
-    ref
+    ref,
+    compose
   )
   let registry = JSON.parse(registryText)
   files.set('registry.json', registryText)
@@ -521,7 +530,13 @@ async function readEnvironmentsConfig(
   if (compose) {
     registry = composeRegistry(
       JSON.parse(
-        await readEnvironmentsFile(octokit, repository, 'registry.json', 'main')
+        await readEnvironmentsFile(
+          octokit,
+          repository,
+          'registry.json',
+          'main',
+          compose
+        )
       ),
       registry,
       environments,
@@ -531,7 +546,10 @@ async function readEnvironmentsConfig(
   }
 
   for (const path of paths) {
-    files.set(path, await readEnvironmentsFile(octokit, repository, path, ref))
+    files.set(
+      path,
+      await readEnvironmentsFile(octokit, repository, path, ref, compose)
+    )
   }
 
   return { registry, files }

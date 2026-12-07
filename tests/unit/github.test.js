@@ -502,7 +502,7 @@ describe('writeEnvironmentsConfig', () => {
     )
   })
 
-  test('refuses an environment without parameters', async () => {
+  test('keeps a missing schema 1 parameter file as a plain error', async () => {
     nock(API)
       .get(`${ENVIRONMENTS}/contents/registry.json`)
       .query(true)
@@ -518,17 +518,17 @@ describe('writeEnvironmentsConfig', () => {
       .query(true)
       .reply(404)
 
-    await expect(
-      writeEnvironmentsConfig(createOctokit(), {
-        owner: OWNER,
-        environments: ['sandbox'],
-        dir: join(process.env.RUNNER_TEMP, 'config')
-      })
-    ).rejects.toMatchObject({
-      outcome: 'checks-failed',
+    const error = await writeEnvironmentsConfig(createOctokit(), {
+      owner: OWNER,
+      environments: ['sandbox'],
+      dir: join(process.env.RUNNER_TEMP, 'config')
+    }).catch((caught) => caught)
+
+    expect(error).toMatchObject({
       message:
         'ai-platform-environments has no environments/sandbox/platform.tfvars.json'
     })
+    expect(error).not.toHaveProperty('outcome')
   })
 
   describe('at a settings commit', () => {

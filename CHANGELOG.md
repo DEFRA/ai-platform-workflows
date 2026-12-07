@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.3.0](https://github.com/DEFRA/ai-platform-workflows/compare/v2.2.2...v2.3.0) (2026-12-07)
+
+
+### Features
+
+* read parameters at the pin's settings (T8 to T10) ([#42](https://github.com/DEFRA/ai-platform-workflows/issues/42)) ([5ac1671](https://github.com/DEFRA/ai-platform-workflows/commit/5ac1671e8ef564c2b4b89057602095ee368b0b74))
+
 ## [2.2.2](https://github.com/DEFRA/ai-platform-workflows/compare/v2.2.1...v2.2.2) (2026-12-07)
 
 

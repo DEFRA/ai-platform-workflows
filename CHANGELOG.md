@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.2.2](https://github.com/DEFRA/ai-platform-workflows/compare/v2.2.1...v2.2.2) (2026-12-07)
+
+
+### Bug Fixes
+
+* resolve cross-spawn and minimatch npm audit advisories ([#44](https://github.com/DEFRA/ai-platform-workflows/issues/44)) ([2ac54b4](https://github.com/DEFRA/ai-platform-workflows/commit/2ac54b47e4cf9cd9d6c1982f4b8ef5eebff8df43))
+
 ## [2.2.1](https://github.com/DEFRA/ai-platform-workflows/compare/v2.2.0...v2.2.1) (2026-11-19)
 
 

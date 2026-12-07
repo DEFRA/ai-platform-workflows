@@ -162,7 +162,13 @@ jobs:
       AIP_RELEASE: ${{ matrix.release }}
       AIP_ENTRA_ENABLED: ${{ matrix.entra_enabled }}
       AIP_TEAM_REGISTRATIONS: ${{ matrix.team_registrations }}
-      AIP_CONFIG: config
+      # The release of ai-platform-environments (null at schema 1) and the
+      # commit this environment's parameters were read at, for the run report;
+      # resolve-apply copied them to config/{environment}, one folder per
+      # environment, because each one's pin names its own settings.
+      AIP_SETTINGS: ${{ matrix.settings }}
+      AIP_SETTINGS_SHA: ${{ matrix.settingsSha }}
+      AIP_CONFIG: config/${{ matrix.environment }}
       AIP_BREAK_GLASS: ${{ github.event_name == 'workflow_dispatch' && !endsWith(github.triggering_actor, '[bot]') }}
       AIP_ALLOW_DESTROY: ${{ inputs.allow_destroy }}
       AIP_FORCE_UNLOCK: ${{ inputs.force_unlock }}

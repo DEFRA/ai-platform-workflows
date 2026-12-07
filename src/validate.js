@@ -4,7 +4,18 @@ import {
   writeEnvironmentsConfig,
   writeSummary
 } from './github.js'
-import { kindOf, OutcomeError, pinnedRelease, pinPath } from './gitops.js'
+import {
+  createSettingsReader,
+  kindOf,
+  OutcomeError,
+  pinnedRelease,
+  pinPath,
+  refuseMalformedRelease,
+  refuseMalformedSettings,
+  refuseReleaseBeforeSettingsPin,
+  refuseSettingsWithoutEnvironment,
+  refuseUnpublishedSettings
+} from './gitops.js'
 
 const ENVIRONMENT_FOLDER = /^environments\/([a-z][a-z0-9]{1,15})\//
 
@@ -61,11 +72,53 @@ async function approversOfHead(github, context, pull) {
 }
 
 /**
+ * Proves the pin a pull request proposes the way `submit` proves it before it
+ * writes a pin: the settings are a published release (a tag that names the
+ * pinned commit, on main) that holds the environment's parameters, and the
+ * target release has a pin schema that accepts schema 2, so a pin that merges
+ * here can always be applied and built on. The checks run at the pin in force
+ * (its settings and release are the validation context), so these are the only
+ * look at the proposed ones. A refusal is `checks-failed`; a read that fails
+ * is raised as it is, so an outage is retried, never reported as a refusal.
+ *
+ * @param {object} app - App client that can read ai-platform-environments
+ *   and ai-platform-infra.
+ * @param {string} owner - Organisation of the GitOps repositories.
+ * @param {string} environment - Registry entry name.
+ * @param {{settings: string, settingsSha: string, release: string}} pin - The
+ *   pin at the head.
+ * @returns {Promise<void>} Resolves when the proposed pin is safe.
+ */
+async function proveProposedPin(app, owner, environment, pin) {
+  try {
+    refuseMalformedSettings(pin)
+    refuseMalformedRelease(pin)
+    await refuseUnpublishedSettings(app, owner, pin)
+    await refuseReleaseBeforeSettingsPin(app, owner, pin)
+    await refuseSettingsWithoutEnvironment(
+      app,
+      owner,
+      environment,
+      pin.settingsSha
+    )
+  } catch (error) {
+    if (error instanceof OutcomeError) {
+      throw new OutcomeError('checks-failed', error.message)
+    }
+
+    throw error
+  }
+}
+
+/**
  * prepare-validation: the facts the checks need about a state repository
  * pull request. Finds the one environment it changes, resolves that
- * environment's pinned release and copies its parameters to AIP_CONFIG, and
- * exports AIP_KIND, AIP_ENVIRONMENT, AIP_RELEASE, AIP_SHA, AIP_BASE_SHA,
- * AIP_HEAD_SHA, AIP_AUTHOR, AIP_LABELS and AIP_APPROVERS.
+ * environment's pinned release and copies its parameters to AIP_CONFIG, read
+ * at the settings that pin names (one resolved commit of main for a schema 1
+ * pin), and exports AIP_KIND, AIP_ENVIRONMENT, AIP_RELEASE, AIP_SHA, AIP_BASE_SHA,
+ * AIP_HEAD_SHA, AIP_AUTHOR, AIP_LABELS and AIP_APPROVERS. A pull request that
+ * changes a platform pin to schema 2 also has its proposed settings proved
+ * (`proveProposedPin`).
  *
  * A pull request that changes nothing under environments/ (a change to
  * `.github/`, the README) has no environment to validate: it passes once
@@ -116,28 +169,42 @@ async function prepareValidation({ github, app, context, core, env }) {
   }
 
   const [environment] = environments
-  const { release, sha } = await pinnedRelease({
+  const pinFile = pinPath(environment)
+  const headPin =
+    kind === 'pins'
+      ? await readJson(github, {
+          ...context.repo,
+          path: pinFile,
+          ref: pull.head.sha
+        })
+      : null
+  const pinned = await pinnedRelease({
     github,
     app,
     context,
     kind,
     environment,
     ref: pull.base.sha,
-    fallback:
-      kind === 'pins'
-        ? await readJson(github, {
-            ...context.repo,
-            path: pinPath(environment),
-            ref: pull.head.sha
-          })
-        : null
+    fallback: headPin
   })
+
+  if (
+    headPin?.schemaVersion === 2 &&
+    files.some((file) => file.filename === pinFile)
+  ) {
+    await proveProposedPin(app, context.repo.owner, environment, headPin)
+  }
+
+  const { release, sha } = pinned
   const approvers = await approversOfHead(github, context, pull)
 
+  // The parameters at the settings the pin in force names, as the apply reads
+  // them (a schema 1 pin: one resolved commit of main).
   await writeEnvironmentsConfig(app, {
     owner: context.repo.owner,
     environments: [environment],
-    dir: configDir(env)
+    dir: configDir(env),
+    ...(await createSettingsReader(app, context.repo.owner)(pinned))
   })
 
   const facts = {

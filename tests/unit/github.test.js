@@ -7,11 +7,15 @@ import {
   changedPaths,
   configDir,
   dispatchWorkflow,
+  findTagCommit,
   folderExists,
   includesCommit,
+  isOnMain,
   lastApplied,
   readFile,
   readJson,
+  readEnvironmentsConfig,
+  releaseAcceptsSchema,
   tagCommit,
   verifyRelease,
   withApiVersion,
@@ -310,6 +314,51 @@ describe('tagCommit', () => {
   })
 })
 
+describe('findTagCommit', () => {
+  const tag = { owner: OWNER, repo: 'ai-platform-environments', tag: 'v0.2.0' }
+
+  test('is the commit a lightweight tag points to', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(200, gitRef('c'.repeat(40)))
+
+    await expect(findTagCommit(createOctokit(), tag)).resolves.toBe(
+      'c'.repeat(40)
+    )
+  })
+
+  test('follows an annotated tag to its commit', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(200, gitRef('d'.repeat(40), 'tag'))
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/tags/${'d'.repeat(40)}`)
+      .reply(200, annotatedTag('c'.repeat(40)))
+
+    await expect(findTagCommit(createOctokit(), tag)).resolves.toBe(
+      'c'.repeat(40)
+    )
+  })
+
+  test('is null for a tag GitHub has no ref for', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(404, { message: 'Not Found' })
+
+    await expect(findTagCommit(createOctokit(), tag)).resolves.toBeNull()
+  })
+
+  test('raises any other failure, so a refusal is never decided on a read that did not happen', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(502, { message: 'Bad Gateway' })
+
+    await expect(findTagCommit(createOctokit(), tag)).rejects.toMatchObject({
+      status: 502
+    })
+  })
+})
+
 describe('verifyRelease', () => {
   const SHA = 'c'.repeat(40)
 
@@ -453,7 +502,7 @@ describe('writeEnvironmentsConfig', () => {
     )
   })
 
-  test('refuses an environment without parameters', async () => {
+  test('keeps a missing schema 1 parameter file as a plain error', async () => {
     nock(API)
       .get(`${ENVIRONMENTS}/contents/registry.json`)
       .query(true)
@@ -469,14 +518,341 @@ describe('writeEnvironmentsConfig', () => {
       .query(true)
       .reply(404)
 
-    await expect(
+    const error = await writeEnvironmentsConfig(createOctokit(), {
+      owner: OWNER,
+      environments: ['sandbox'],
+      dir: join(process.env.RUNNER_TEMP, 'config')
+    }).catch((caught) => caught)
+
+    expect(error).toMatchObject({
+      message:
+        'ai-platform-environments has no environments/sandbox/platform.tfvars.json'
+    })
+    expect(error).not.toHaveProperty('outcome')
+  })
+
+  describe('at a settings commit', () => {
+    const SETTINGS = '5'.repeat(40)
+    const dir = () => join(process.env.RUNNER_TEMP, 'config-at-commit')
+    const written = (path) => readFileSync(join(dir(), path), 'utf8')
+
+    function entry(name, overrides = {}) {
+      return {
+        name,
+        class: 'platform-test',
+        autoPin: true,
+        writers: ['ai-platform-orchestrator[bot]'],
+        cdp: { environment: 'dev', awsAccount: '111111111111' },
+        entra: { enabled: true, tenantId: 'tenant-on-main' },
+        runner: { labels: ['ubuntu-26.04'] },
+        ...overrides
+      }
+    }
+
+    function filesAt(ref, registry) {
+      for (const [path, text] of [
+        ['global.tfvars.json', `{"at":"${ref}"}\n`],
+        [
+          'environments%2Finfradev%2Fplatform.tfvars.json',
+          `{"environment":"infradev","at":"${ref}"}\n`
+        ]
+      ]) {
+        nock(API)
+          .get(`${ENVIRONMENTS}/contents/${path}`)
+          .query({ ref })
+          .reply(200, fileContent(text))
+      }
+
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref })
+        .reply(200, fileContent(registry))
+    }
+
+    const write = (options) =>
       writeEnvironmentsConfig(createOctokit(), {
         owner: OWNER,
-        environments: ['sandbox'],
-        dir: join(process.env.RUNNER_TEMP, 'config')
+        environments: ['infradev'],
+        dir: dir(),
+        ...options
       })
-    ).rejects.toThrow(
-      'ai-platform-environments has no environments/sandbox/platform.tfvars.json'
-    )
+
+    test('reads every file at the one commit when the registry is not composed (schema 1)', async () => {
+      filesAt(SETTINGS, { environments: [entry('infradev')] })
+
+      const registry = await write({ ref: SETTINGS })
+
+      expect(registry.environments[0].name).toBe('infradev')
+      expect(written('global.tfvars.json')).toBe(`{"at":"${SETTINGS}"}\n`)
+      expect(written('environments/infradev/platform.tfvars.json')).toContain(
+        SETTINGS
+      )
+      expect(JSON.parse(written('registry.json')).environments).toEqual([
+        entry('infradev')
+      ])
+      expect(nock.pendingMocks()).toEqual([])
+    })
+
+    test('reads the parameters at the commit and cdp and entra at the commit, every other registry field at main (D3)', async () => {
+      filesAt(SETTINGS, {
+        environments: [
+          entry('infradev', {
+            writers: ['someone-removed[bot]'],
+            autoPin: false,
+            cdp: { environment: 'dev', awsAccount: '222222222222' },
+            entra: { enabled: false, tenantId: 'tenant-at-commit' },
+            runner: { labels: ['old-runner'] }
+          })
+        ]
+      })
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent({ environments: [entry('infradev')] }))
+
+      const registry = await write({ ref: SETTINGS, compose: true })
+
+      expect(registry.environments).toEqual([
+        entry('infradev', {
+          cdp: { environment: 'dev', awsAccount: '222222222222' },
+          entra: { enabled: false, tenantId: 'tenant-at-commit' }
+        })
+      ])
+      expect(JSON.parse(written('registry.json'))).toEqual(registry)
+      expect(written('global.tfvars.json')).toBe(`{"at":"${SETTINGS}"}\n`)
+    })
+
+    test('leaves the other environments of the registry as main has them', async () => {
+      filesAt(SETTINGS, { environments: [entry('infradev')] })
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(
+          200,
+          fileContent({ environments: [entry('infradev'), entry('sandbox')] })
+        )
+
+      const registry = await write({ ref: SETTINGS, compose: true })
+
+      expect(registry.environments.map((e) => e.name)).toEqual([
+        'infradev',
+        'sandbox'
+      ])
+    })
+
+    test('drops a cdp that the commit does not have, since cdp is what the commit pins', async () => {
+      const { cdp, ...withoutCdp } = entry('infradev')
+      filesAt(SETTINGS, { environments: [withoutCdp] })
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent({ environments: [entry('infradev')] }))
+
+      const registry = await write({ ref: SETTINGS, compose: true })
+
+      expect(registry.environments[0]).not.toHaveProperty('cdp')
+    })
+
+    test('refuses a commit whose registry has no entry for the environment', async () => {
+      filesAt(SETTINGS, { environments: [entry('sandbox')] })
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent({ environments: [entry('infradev')] }))
+
+      await expect(
+        write({ ref: SETTINGS, compose: true })
+      ).rejects.toMatchObject({
+        outcome: 'checks-failed',
+        message: `ai-platform-environments registry.json at ${SETTINGS} has no entry for infradev`
+      })
+    })
+
+    test('keeps the registry of main as it is where main has no entry for the environment', async () => {
+      filesAt(SETTINGS, { environments: [entry('infradev')] })
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent({ environments: [entry('sandbox')] }))
+
+      const registry = await write({ ref: SETTINGS, compose: true })
+
+      expect(registry.environments.map((e) => e.name)).toEqual(['sandbox'])
+    })
+
+    test('refuses a commit with no registry.json', async () => {
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: SETTINGS })
+        .reply(404)
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent({ environments: [entry('infradev')] }))
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/global.tfvars.json`)
+        .query(true)
+        .reply(200, fileContent('{}'))
+      nock(API)
+        .get(
+          `${ENVIRONMENTS}/contents/environments%2Finfradev%2Fplatform.tfvars.json`
+        )
+        .query(true)
+        .reply(200, fileContent('{}'))
+
+      await expect(
+        write({ ref: SETTINGS, compose: true })
+      ).rejects.toMatchObject({
+        outcome: 'checks-failed',
+        message: `ai-platform-environments has no registry.json at ${SETTINGS}`
+      })
+    })
+
+    test('reads the files without writing any, for a check before a commit', async () => {
+      filesAt(SETTINGS, { environments: [entry('infradev')] })
+      nock(API)
+        .get(`${ENVIRONMENTS}/contents/registry.json`)
+        .query({ ref: 'main' })
+        .reply(200, fileContent({ environments: [entry('infradev')] }))
+      const { registry, files } = await readEnvironmentsConfig(
+        createOctokit(),
+        {
+          owner: OWNER,
+          environments: ['infradev'],
+          ref: SETTINGS,
+          compose: true
+        }
+      )
+
+      expect(registry.environments[0].name).toBe('infradev')
+      expect([...files.keys()].sort()).toEqual([
+        'environments/infradev/platform.tfvars.json',
+        'global.tfvars.json',
+        'registry.json'
+      ])
+    })
+  })
+})
+
+describe('isOnMain', () => {
+  const SETTINGS = '5'.repeat(40)
+  const asked = (reply, status = 200) =>
+    nock(API)
+      .get(`${ENVIRONMENTS}/compare/${SETTINGS}...main`)
+      .query(true)
+      .reply(status, reply)
+
+  test.each(['ahead', 'identical'])(
+    'is true when main is %s of the commit, which is then one of main',
+    async (status) => {
+      asked(comparison({ status }))
+
+      await expect(
+        isOnMain(createOctokit(), {
+          owner: OWNER,
+          repo: 'ai-platform-environments',
+          sha: SETTINGS
+        })
+      ).resolves.toBe(true)
+    }
+  )
+
+  test.each(['behind', 'diverged'])(
+    'is false when main is %s the commit, which is then on a branch',
+    async (status) => {
+      asked(comparison({ status }))
+
+      await expect(
+        isOnMain(createOctokit(), {
+          owner: OWNER,
+          repo: 'ai-platform-environments',
+          sha: SETTINGS
+        })
+      ).resolves.toBe(false)
+    }
+  )
+
+  test('is false for a commit GitHub does not know', async () => {
+    asked({ message: 'Not Found' }, 404)
+
+    await expect(
+      isOnMain(createOctokit(), {
+        owner: OWNER,
+        repo: 'ai-platform-environments',
+        sha: SETTINGS
+      })
+    ).resolves.toBe(false)
+  })
+
+  test('fails, and so decides nothing, when GitHub is down', async () => {
+    asked({ message: 'Server Error' }, 502)
+
+    await expect(
+      isOnMain(createOctokit(), {
+        owner: OWNER,
+        repo: 'ai-platform-environments',
+        sha: SETTINGS
+      })
+    ).rejects.toMatchObject({ status: 502 })
+  })
+})
+
+describe('releaseAcceptsSchema', () => {
+  const SCHEMA = 'schemas%2Fpin.schema.json'
+  const schemaAt = (ref, document, status = 200) =>
+    nock(API)
+      .get(`${INFRA}/contents/${SCHEMA}`)
+      .query({ ref })
+      .reply(status, status === 200 ? fileContent(document) : document)
+
+  test('is true for a release whose pin schema accepts the version', async () => {
+    schemaAt('v0.16.0', { properties: { schemaVersion: { enum: [1, 2] } } })
+
+    await expect(
+      releaseAcceptsSchema(createOctokit(), OWNER, 'v0.16.0', 2)
+    ).resolves.toBe(true)
+  })
+
+  test('is false for a release from before it, which only knows schema 1', async () => {
+    schemaAt('v0.15.0', { properties: { schemaVersion: { const: 1 } } })
+
+    await expect(
+      releaseAcceptsSchema(createOctokit(), OWNER, 'v0.15.0', 2)
+    ).resolves.toBe(false)
+  })
+
+  test('is false for a release that has no pin schema, or no such tag', async () => {
+    schemaAt('v0.1.0', { message: 'Not Found' }, 404)
+
+    await expect(
+      releaseAcceptsSchema(createOctokit(), OWNER, 'v0.1.0', 2)
+    ).resolves.toBe(false)
+  })
+
+  test('is false for a schema it cannot read the version rule of', async () => {
+    schemaAt('v9.0.0', { properties: {} })
+
+    await expect(
+      releaseAcceptsSchema(createOctokit(), OWNER, 'v9.0.0', 2)
+    ).resolves.toBe(false)
+  })
+
+  test('is false for a pin schema that is not JSON', async () => {
+    nock(API)
+      .get(`${INFRA}/contents/${SCHEMA}`)
+      .query({ ref: 'v9.0.1' })
+      .reply(200, fileContent('not json'))
+
+    await expect(
+      releaseAcceptsSchema(createOctokit(), OWNER, 'v9.0.1', 2)
+    ).resolves.toBe(false)
+  })
+
+  test('fails, and so decides nothing, when GitHub is down', async () => {
+    schemaAt('v0.16.0', { message: 'Server Error' }, 502)
+
+    await expect(
+      releaseAcceptsSchema(createOctokit(), OWNER, 'v0.16.0', 2)
+    ).rejects.toMatchObject({ status: 502 })
   })
 })

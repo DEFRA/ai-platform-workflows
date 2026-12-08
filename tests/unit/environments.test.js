@@ -355,6 +355,45 @@ describe('stageEnvironments', () => {
     })
   })
 
+  test('stages everything when AIP_ENVIRONMENTS is not set at all', async () => {
+    checkout()
+
+    await expect(stage(undefined)).resolves.toEqual({
+      environments: ['alpha', 'beta', 'gamma']
+    })
+    expect(staged().folders).toEqual(['alpha', 'beta', 'gamma'])
+  })
+
+  test('stages a checkout with no environments/ folder, leaving the checks to report each missing parameters file', async () => {
+    checkout(['alpha'])
+    rmSync(join(root, 'source/environments'), { recursive: true })
+
+    await expect(stage('alpha')).resolves.toEqual({
+      environments: ['alpha']
+    })
+    expect(existsSync(join(root, 'stage/environments'))).toBe(false)
+    expect(existsSync(join(root, 'stage/registry.json'))).toBe(true)
+  })
+
+  test.each([
+    ['one environment is listed', 'alpha', ['alpha']],
+    ['none is listed', '', []]
+  ])(
+    'copies a registry with no environments list as it is, for the checks to judge, when %s',
+    async (_, names, expected) => {
+      write('source/registry.json', '{"schemaVersion":1}')
+      write('source/environments/alpha/platform.tfvars.json', '{}')
+
+      await expect(stage(names)).resolves.toEqual({ environments: expected })
+      expect(
+        JSON.parse(readFileSync(join(root, 'stage/registry.json'), 'utf8'))
+      ).toEqual({ schemaVersion: 1 })
+      expect(
+        existsSync(join(root, 'stage/environments/alpha/platform.tfvars.json'))
+      ).toBe(true)
+    }
+  )
+
   test.each([
     ['no registry.json', null],
     ['a registry that is not JSON', '{']

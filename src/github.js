@@ -15,6 +15,11 @@ const RECENT_DEPLOYMENTS = 30
 const COMPARE_FILE_LIMIT = 300
 const COMMIT_SHA = /^[0-9a-f]{40}$/
 const RELEASE_TAG = /^v\d+\.\d+\.\d+$/
+const RELEASE_TAG_PARTS = /^v(\d+)\.(\d+)\.(\d+)$/
+
+function byVersion([majorA, minorA, patchA], [majorB, minorB, patchB]) {
+  return majorA - majorB || minorA - minorB || patchA - patchB
+}
 
 /**
  * Sends every request of a client with the contract's API version.
@@ -286,6 +291,41 @@ async function tagCommit(octokit, { owner, repo, tag }) {
  */
 function findTagCommit(octokit, tag) {
   return unless404(tagCommit(octokit, tag))
+}
+
+/**
+ * The newest published release of a repository by version, not by date or
+ * name, and the commit its tag points to. Drafts, pre-releases and tags that
+ * are not vX.Y.Z are left out. A tag GitHub has no ref for is raised, never
+ * replaced by an older release.
+ *
+ * @param {object} octokit - Client that can read the repository.
+ * @param {{owner: string, repo: string}} repository
+ * @returns {Promise<{tag: string, sha: string} | null>} Null when nothing is
+ *   published.
+ */
+async function newestPublishedRelease(octokit, { owner, repo }) {
+  const releases = await octokit.paginate(octokit.rest.repos.listReleases, {
+    owner,
+    repo,
+    per_page: 100
+  })
+  const versions = releases
+    .filter((item) => !item.draft && !item.prerelease)
+    .map((item) => ({
+      tag: item.tag_name,
+      numbers: RELEASE_TAG_PARTS.exec(item.tag_name)?.slice(1).map(Number)
+    }))
+    .filter((item) => item.numbers)
+    .sort((a, b) => byVersion(b.numbers, a.numbers))
+
+  if (versions.length === 0) {
+    return null
+  }
+
+  const { tag } = versions[0]
+
+  return { tag, sha: await tagCommit(octokit, { owner, repo, tag }) }
 }
 
 /**
@@ -602,6 +642,7 @@ export {
   isOnMain,
   lastApplied,
   latestDeployment,
+  newestPublishedRelease,
   readBlob,
   readEnvironmentsConfig,
   readFile,

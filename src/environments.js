@@ -1,106 +1,238 @@
 import {
-  changedPaths,
-  dispatchWorkflow,
+  copyFileSync,
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync
+} from 'node:fs'
+import { join } from 'node:path'
+
+import {
+  configDir,
   gitopsRepo,
-  readFile,
   readJson,
   tagCommit,
+  verifyRelease,
   writeSummary
 } from './github.js'
-import { pinPath } from './gitops.js'
+import { environmentName, OutcomeError, pinPath } from './gitops.js'
 
-// Files every environment's apply reads.
-const SHARED_FILES = new Set(['registry.json', 'global.tfvars.json'])
-const NO_COMMIT = /^0{40}$/
-
-/**
- * latest-release: the newest ai-platform-infra release, which validates the
- * configuration in ai-platform-environments. Exports AIP_RELEASE and AIP_SHA.
- *
- * @param {object} input - Command context from main.js.
- * @returns {Promise<{release: string, sha: string}>} The release.
- */
-async function latestRelease({ github, context, core }) {
-  const infra = gitopsRepo(context.repo.owner, 'infra')
-  const { data } = await github.rest.repos.getLatestRelease(infra)
-  const sha = await tagCommit(github, { ...infra, tag: data.tag_name })
-
-  core.exportVariable('AIP_RELEASE', data.tag_name)
-  core.exportVariable('AIP_SHA', sha)
+async function latestInfraRelease(octokit, owner) {
+  const infra = gitopsRepo(owner, 'infra')
+  const { data } = await octokit.rest.repos.getLatestRelease(infra)
+  const sha = await tagCommit(octokit, { ...infra, tag: data.tag_name })
 
   return { release: data.tag_name, sha }
 }
 
 /**
- * dispatch-changed-environments: after a merge to main of
- * ai-platform-environments, dispatches the platform apply for each
- * environment whose parameters changed, or for every environment when a
- * shared file changed. An environment without a pin is skipped: its first
- * pin applies its parameters.
+ * latest-release: the newest ai-platform-infra release. Exports
+ * AIP_INFRA_RELEASE and AIP_INFRA_SHA, names of their own so that the AIP_TAG
+ * and AIP_SHA of the release a run is making stay as they are.
+ *
+ * @param {object} input - Command context from main.js.
+ * @returns {Promise<{release: string, sha: string}>} The release.
+ */
+async function latestRelease({ github, context, core }) {
+  const { release, sha } = await latestInfraRelease(github, context.repo.owner)
+
+  core.exportVariable('AIP_INFRA_RELEASE', release)
+  core.exportVariable('AIP_INFRA_SHA', sha)
+
+  return { release, sha }
+}
+
+/**
+ * plan-environments-validation: what each environment of a pull request in
+ * ai-platform-environments is validated at. An environment is checked by the
+ * ai-platform-infra release its own pin names (the pin on main of
+ * ai-platform-deployments, proved to be that commit, as a pin change is); one
+ * with no pin yet by the latest release. Environments on one commit are
+ * validated together. A registry with no environments, or one the checks must
+ * judge, is one run at the latest release over everything.
+ *
+ * Result: `matrix.include`, one `{release, sha, environments}` per commit,
+ * `environments` the comma-separated names ('' for everything).
  *
  * @param {object} input - Command context from main.js; `github` reads this
- *   repository, `app` dispatches in ai-platform-deployments.
- * @returns {Promise<{dispatched: string[]}>} The environments dispatched.
+ *   repository's pull request head, `app` the pins and the releases of
+ *   ai-platform-infra.
+ * @returns {Promise<{matrix: {include: object[]}}>} The groups to validate.
  */
-async function dispatchChangedEnvironments({ github, app, context, core }) {
-  const { owner, repo } = context.repo
-  const before = context.payload.before ?? ''
+async function planEnvironmentsValidation({ github, app, context, core }) {
+  const { owner } = context.repo
+  const head = context.payload.pull_request.head.sha
   const registry = await readJson(github, {
-    owner,
-    repo,
+    ...context.repo,
     path: 'registry.json',
-    ref: context.sha
+    ref: head
   })
-  const paths = NO_COMMIT.test(before)
-    ? null
-    : await changedPaths(github, {
-        owner,
-        repo,
-        base: before,
-        head: context.sha
-      })
-  const shared = paths === null || paths.some((path) => SHARED_FILES.has(path))
-  const changed = registry.environments
-    .map((entry) => entry.name)
-    .filter(
-      (name) =>
-        shared || paths.some((path) => path.startsWith(`environments/${name}/`))
+
+  if (registry === null) {
+    throw new OutcomeError(
+      'checks-failed',
+      `registry.json is missing at ${head.slice(0, 7)}, the head of this pull request`
     )
-  const deployments = gitopsRepo(owner, 'deployments')
-  const dispatched = []
+  }
+
+  const names = Array.isArray(registry.environments)
+    ? registry.environments.map((entry) => environmentName(entry?.name))
+    : []
+  let latest
+  const groups = new Map()
   const lines = []
 
-  for (const environment of changed) {
-    const pin = await readFile(app, {
-      ...deployments,
-      path: pinPath(environment),
+  function addTo({ release, sha }, environment) {
+    const group = groups.get(sha) ?? { release, sha, environments: [] }
+
+    group.environments.push(environment)
+    groups.set(sha, group)
+  }
+
+  for (const name of names) {
+    const pin = await readJson(app, {
+      ...gitopsRepo(owner, 'deployments'),
+      path: pinPath(name),
       ref: 'main'
     })
 
-    if (pin === null) {
-      lines.push(`- \`${environment}\`: no pin yet; its first pin applies it`)
-      continue
+    if (pin) {
+      await verifyRelease(app, owner, pin)
+      addTo(pin, name)
+      lines.push(`- \`${name}\` at ${pin.release}`)
+    } else {
+      latest ??= latestInfraRelease(app, owner)
+      addTo(await latest, name)
+      lines.push(
+        `- \`${name}\` at ${(await latest).release} (latest: no pin yet)`
+      )
     }
-
-    const url = await dispatchWorkflow(app, {
-      ...deployments,
-      workflow: 'apply.yml',
-      inputs: {
-        environment,
-        reason: `parameters changed in ${context.sha.slice(0, 7)}`
-      }
-    })
-    dispatched.push(environment)
-    lines.push(`- \`${environment}\`: ${url ?? 'started'}`)
   }
 
-  await writeSummary(
-    core,
-    'Platform applies dispatched',
-    lines.length > 0 ? lines : ['No environment changed.']
-  )
+  if (names.length === 0) {
+    latest = await latestInfraRelease(app, owner)
+    groups.set(latest.sha, { ...latest, environments: [] })
+    lines.push(`- everything at ${latest.release} (latest)`)
+  }
 
-  return { dispatched }
+  await writeSummary(core, 'Validated at', lines)
+
+  return {
+    matrix: {
+      include: [...groups.values()].map(({ environments, ...at }) => ({
+        ...at,
+        environments: environments.join(',')
+      }))
+    }
+  }
 }
 
-export { dispatchChangedEnvironments, latestRelease }
+function readRegistry(source) {
+  const path = join(source, 'registry.json')
+
+  if (!existsSync(path)) {
+    throw new OutcomeError('checks-failed', 'registry.json is missing')
+  }
+
+  try {
+    return JSON.parse(readFileSync(path, 'utf8'))
+  } catch {
+    throw new OutcomeError('checks-failed', 'registry.json is not valid JSON')
+  }
+}
+
+function foldersOf(path) {
+  return existsSync(path)
+    ? readdirSync(path, { withFileTypes: true })
+        .filter((entry) => entry.isDirectory())
+        .map((entry) => entry.name)
+    : []
+}
+
+/**
+ * stage-environments: copies a checkout of ai-platform-environments to
+ * AIP_CONFIG with only the environments of one release group, so the checks of
+ * that release validate those and no other: the shared parameters, the
+ * registry cut to them, and their folders. A missing file or folder is left
+ * for the checks to report. Staging hides any folder the registry does not
+ * list, so it is refused here. With no environment listed everything is
+ * copied.
+ *
+ * Inputs: AIP_SOURCE (the checkout), AIP_CONFIG (where to copy, `config` by
+ * default), AIP_ENVIRONMENTS (comma-separated registry names).
+ *
+ * @param {object} input - Command context from main.js.
+ * @returns {Promise<{environments: string[]}>} The environments staged.
+ */
+async function stageEnvironments({ env }) {
+  const source = env.AIP_SOURCE
+  const destination = configDir(env)
+  const names = (env.AIP_ENVIRONMENTS ?? '')
+    .split(',')
+    .filter(Boolean)
+    .map(environmentName)
+  const registry = readRegistry(source)
+  const listed = Array.isArray(registry.environments)
+    ? registry.environments.map((entry) => entry?.name)
+    : null
+  const present = foldersOf(join(source, 'environments'))
+
+  if (names.length > 0 && listed) {
+    for (const name of names) {
+      if (!listed.includes(name)) {
+        throw new OutcomeError(
+          'checks-failed',
+          `${name} is not in the registry`
+        )
+      }
+    }
+
+    for (const folder of present) {
+      if (!listed.includes(folder)) {
+        throw new OutcomeError(
+          'checks-failed',
+          `environments/${folder} is not in the registry`
+        )
+      }
+    }
+  }
+
+  const staged = {
+    ...registry,
+    ...(listed &&
+      names.length > 0 && {
+        environments: registry.environments.filter((entry) =>
+          names.includes(entry.name)
+        )
+      })
+  }
+
+  mkdirSync(destination, { recursive: true })
+  writeFileSync(
+    join(destination, 'registry.json'),
+    `${JSON.stringify(staged, null, 2)}\n`
+  )
+
+  if (existsSync(join(source, 'global.tfvars.json'))) {
+    copyFileSync(
+      join(source, 'global.tfvars.json'),
+      join(destination, 'global.tfvars.json')
+    )
+  }
+
+  for (const folder of names.length > 0 ? names : present) {
+    if (present.includes(folder)) {
+      cpSync(
+        join(source, 'environments', folder),
+        join(destination, 'environments', folder),
+        { recursive: true }
+      )
+    }
+  }
+
+  return { environments: names.length > 0 ? names : (listed ?? []) }
+}
+
+export { latestRelease, planEnvironmentsValidation, stageEnvironments }

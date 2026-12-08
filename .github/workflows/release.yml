@@ -3,8 +3,12 @@ name: Release
 # release-please with the GitHub App's token, because a tag created with
 # GITHUB_TOKEN starts no workflow. ai-platform-workflows: moves the major tag
 # to the release. ai-platform-infra: submits a pin of the release for every
-# registry entry with autoPin (D9). ai-platform-environments: makes the
-# settings release only (a pin of it is a later change).
+# registry entry with autoPin (D9). ai-platform-environments: the settings
+# release pins every autoPin environment at its current release with the new
+# settings (D21); a merge pins and applies nothing.
+#
+# The commands run at v2, the version this workflow is called at, so a release
+# of any kind runs the commands of the version that made it.
 
 on:
   workflow_call:
@@ -14,7 +18,7 @@ on:
         required: true
     inputs:
       kind:
-        description: infra, workflows or environments (a settings release; it only releases, nothing is pinned or moved).
+        description: infra, workflows or environments (a settings release; it pins every autoPin environment).
         type: string
         required: true
 
@@ -48,7 +52,7 @@ jobs:
       # Also on a rerun, which release-please reports as no release, so the
       # idempotent steps below can finish a run that failed after the release.
       - name: Find the release this run made
-        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@75aeb13f2cddd3627027f503e5c82766e2295677 # v2 does not exist until this release makes it
+        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@v2
         with:
           command: resolve-release
           token: ${{ steps.releaser.outputs.token }}
@@ -59,7 +63,7 @@ jobs:
 
       - name: Move the major tag
         if: inputs.kind == 'workflows' && env.AIP_TAG != ''
-        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@75aeb13f2cddd3627027f503e5c82766e2295677 # v2 does not exist until this release makes it
+        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@v2
         with:
           command: move-major-tag
           token: ${{ steps.releaser.outputs.token }}
@@ -83,10 +87,50 @@ jobs:
 
       - name: Submit the pin for every autoPin environment
         if: steps.pinner.outcome == 'success'
-        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@75aeb13f2cddd3627027f503e5c82766e2295677 # v2 does not exist until this release makes it
+        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@v2
         with:
           command: submit-auto-pins
           token: ${{ steps.pinner.outputs.token }}
         env:
           AIP_CANONICAL_MODULE: release/checks/src/canonical-json.js
           AIP_APP_SLUG: ${{ steps.pinner.outputs.app-slug }}
+
+      # A settings release reads this repository with the job's own token and
+      # needs an App token for ai-platform-deployments only: the pins it reads
+      # and the submit workflow it dispatches.
+      - id: settings-pinner
+        if: inputs.kind == 'environments' && env.AIP_TAG != ''
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ vars.GITOPS_APP_CLIENT_ID }}
+          private-key: ${{ secrets.GITOPS_APP_PRIVATE_KEY }}
+          repositories: ai-platform-deployments
+          permission-contents: read
+          permission-actions: write
+
+      # The pins are serialised by the checks of the newest ai-platform-infra
+      # release. Its own names (AIP_INFRA_*) leave AIP_TAG and AIP_SHA, the
+      # settings release, as they are.
+      - name: Find the newest ai-platform-infra release
+        if: steps.settings-pinner.outcome == 'success'
+        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@v2
+        with:
+          command: latest-release
+
+      - if: steps.settings-pinner.outcome == 'success'
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ github.repository_owner }}/ai-platform-infra
+          ref: ${{ env.AIP_INFRA_SHA }}
+          path: release
+          persist-credentials: false
+
+      - name: Submit the settings pin for every autoPin environment
+        if: steps.settings-pinner.outcome == 'success'
+        uses: DEFRA/ai-platform-workflows/.github/actions/gitops@v2
+        with:
+          command: submit-settings-pins
+          app-token: ${{ steps.settings-pinner.outputs.token }}
+        env:
+          AIP_CANONICAL_MODULE: release/checks/src/canonical-json.js
+          AIP_APP_SLUG: ${{ steps.settings-pinner.outputs.app-slug }}

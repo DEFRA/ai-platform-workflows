@@ -438,6 +438,139 @@ describe('the publish-event action', () => {
   })
 })
 
+describe('release.yml', () => {
+  const file = '.github/workflows/release.yml'
+  const text = read(file)
+
+  // The one step that holds a marker.
+  function step(marker) {
+    const found = text.split(/^(?= {6}- )/m).filter((s) => s.includes(marker))
+
+    expect(found).toHaveLength(1)
+
+    return found[0]
+  }
+
+  test('runs the commands of the version it is called at, not of the first v2 commit', () => {
+    expect(text).not.toMatch(/actions\/gitops@[0-9a-f]{40}/)
+    // resolve-release, move-major-tag, submit-auto-pins, latest-release and
+    // submit-settings-pins.
+    expect(text.match(/actions\/gitops@v2/g)).toHaveLength(5)
+  })
+
+  test('an infra release submits the auto pins with a token for the two repositories it reads and the one it dispatches in', () => {
+    const pinner = step('id: pinner')
+
+    expect(pinner).toContain("if: inputs.kind == 'infra' && env.AIP_TAG != ''")
+    expect(pinner).toContain(
+      'repositories: ai-platform-environments,ai-platform-deployments'
+    )
+    expect(step('command: submit-auto-pins')).toContain(
+      "if: steps.pinner.outcome == 'success'"
+    )
+  })
+
+  test('an environments release submits the settings pins with a token that reads and dispatches in ai-platform-deployments only', () => {
+    const pinner = step('id: settings-pinner')
+
+    expect(pinner).toContain(
+      "if: inputs.kind == 'environments' && env.AIP_TAG != ''"
+    )
+    expect(pinner).toContain('repositories: ai-platform-deployments\n')
+    expect(pinner).toContain('permission-contents: read')
+    expect(pinner).toContain('permission-actions: write')
+    expect(pinner.match(/permission-[a-z-]+/g).sort()).toEqual([
+      'permission-actions',
+      'permission-contents'
+    ])
+
+    const submit = step('command: submit-settings-pins')
+
+    expect(submit).toContain("if: steps.settings-pinner.outcome == 'success'")
+    expect(submit).toContain(
+      'app-token: ${{ steps.settings-pinner.outputs.token }}'
+    )
+    // The settings release is in AIP_TAG and AIP_SHA: the infra release that
+    // supplies the canonical serialisation must not replace them.
+    expect(submit).toContain(
+      'AIP_CANONICAL_MODULE: release/checks/src/canonical-json.js'
+    )
+    expect(step('command: latest-release')).toContain(
+      "if: steps.settings-pinner.outcome == 'success'"
+    )
+  })
+
+  test('reads the canonical serialisation from the newest infra release, in the same folder an infra release reads its own', () => {
+    const checkout = step(
+      'repository: ${{ github.repository_owner }}/ai-platform-infra'
+    )
+
+    expect(checkout).toContain('ref: ${{ env.AIP_INFRA_SHA }}')
+    expect(checkout).toContain('path: release')
+    expect(checkout).toContain('persist-credentials: false')
+  })
+})
+
+describe('validate-environments.yml', () => {
+  const file = 'validate-environments.yml'
+  const text = read(`.github/workflows/${file}`)
+
+  test('dispatches nothing after a merge: no push job, no dispatch command, no actions write', () => {
+    expect(text).not.toContain("github.event_name == 'push'")
+    expect(text).not.toContain('dispatch-changed-environments')
+    expect(text).not.toMatch(/permission-actions|actions: write/)
+  })
+
+  test('plans what each environment is validated at before anything is checked out', () => {
+    const plan = job(file, 'plan')
+
+    expect(plan).toContain("if: github.event_name == 'pull_request'")
+    expect(plan).toContain('command: plan-environments-validation')
+    expect(plan).toContain('app-token: ${{ steps.reader.outputs.token }}')
+    expect(plan).toContain(
+      'matrix: ${{ toJSON(fromJSON(steps.plan.outputs.result).matrix) }}'
+    )
+    // Reads the pins in ai-platform-deployments and the releases of
+    // ai-platform-infra; nothing is written.
+    expect(plan).toContain(
+      'repositories: ai-platform-deployments,ai-platform-infra'
+    )
+    expect(plan.match(/permission-[a-z-]+: [a-z]+/g)).toEqual([
+      'permission-contents: read'
+    ])
+  })
+
+  test('checks each release group with the checks of that release, over the environments of the group only', () => {
+    const check = job(file, 'check')
+
+    expect(check).toMatch(/^ {4}needs: plan$/m)
+    expect(check).toContain(
+      'matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}'
+    )
+    expect(check).toContain('fail-fast: false')
+    expect(check).toContain('sha: ${{ matrix.sha }}')
+    expect(check).toContain('AIP_ENVIRONMENTS: ${{ matrix.environments }}')
+    expect(check).toContain('command: stage-environments')
+    expect(check).toContain(
+      'run: node "$AIP_CHECKS" environments --infra "$AIP_INFRA" --environments "$AIP_CONFIG" --reject-placeholders'
+    )
+  })
+
+  test('keeps the required check name validate, which fails unless every release group passed', () => {
+    const validate = job(file, 'validate')
+
+    expect(validate).toMatch(/^ {4}name: validate$/m)
+    expect(validate).toMatch(/^ {4}needs: \[plan, check\]$/m)
+    expect(validate).toContain(
+      "if: always() && github.event_name == 'pull_request'"
+    )
+    expect(validate).toContain(
+      "if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')"
+    )
+    expect(validate).toMatch(/^ {4}permissions: \{\}$/m)
+  })
+})
+
 describe('workflow-checks.yml', () => {
   test('shellchecks the scripts, the setup scripts included', () => {
     expect(read('.github/workflows/workflow-checks.yml')).toContain(

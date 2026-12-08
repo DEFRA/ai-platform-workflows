@@ -343,6 +343,27 @@ describe('stageEnvironments', () => {
     })
   })
 
+  test('refuses a regular file under environments/ that the registry does not list, as the checks would', async () => {
+    checkout()
+    write('source/environments/orphan', 'not a folder')
+
+    await expect(stage('alpha')).rejects.toMatchObject({
+      outcome: 'checks-failed',
+      message: 'environments/orphan is not in the registry'
+    })
+  })
+
+  test('copies an unregistered file too when everything is staged, so the checks see it', async () => {
+    checkout()
+    write('source/environments/README.md', 'stray')
+
+    await stage('')
+
+    expect(
+      readFileSync(join(root, 'stage/environments/README.md'), 'utf8')
+    ).toBe('stray')
+  })
+
   test.each([
     ['one the registry does not list', 'alpha,delta', /delta is not in the/],
     ['a name that is not a registry name', '../etc', /invalid environment/]

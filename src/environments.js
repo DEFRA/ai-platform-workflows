@@ -143,12 +143,10 @@ function readRegistry(source) {
   }
 }
 
-function foldersOf(path) {
-  return existsSync(path)
-    ? readdirSync(path, { withFileTypes: true })
-        .filter((entry) => entry.isDirectory())
-        .map((entry) => entry.name)
-    : []
+// Every entry under a folder, files and links as well as folders, which is
+// what the checks read.
+function entriesOf(path) {
+  return existsSync(path) ? readdirSync(path) : []
 }
 
 /**
@@ -156,9 +154,9 @@ function foldersOf(path) {
  * AIP_CONFIG with only the environments of one release group, so the checks of
  * that release validate those and no other: the shared parameters, the
  * registry cut to them, and their folders. A missing file or folder is left
- * for the checks to report. Staging hides any folder the registry does not
- * list, so it is refused here. With no environment listed everything is
- * copied.
+ * for the checks to report. Staging hides any entry the registry does not
+ * list, so it is refused here, a file or a link as much as a folder. With no
+ * environment listed everything under environments/ is copied.
  *
  * Inputs: AIP_SOURCE (the checkout), AIP_CONFIG (where to copy, `config` by
  * default), AIP_ENVIRONMENTS (comma-separated registry names).
@@ -177,7 +175,7 @@ async function stageEnvironments({ env }) {
   const listed = Array.isArray(registry.environments)
     ? registry.environments.map((entry) => entry?.name)
     : null
-  const present = foldersOf(join(source, 'environments'))
+  const present = entriesOf(join(source, 'environments'))
 
   if (names.length > 0 && listed) {
     for (const name of names) {
@@ -189,11 +187,11 @@ async function stageEnvironments({ env }) {
       }
     }
 
-    for (const folder of present) {
-      if (!listed.includes(folder)) {
+    for (const entry of present) {
+      if (!listed.includes(entry)) {
         throw new OutcomeError(
           'checks-failed',
-          `environments/${folder} is not in the registry`
+          `environments/${entry} is not in the registry`
         )
       }
     }
@@ -222,11 +220,11 @@ async function stageEnvironments({ env }) {
     )
   }
 
-  for (const folder of names.length > 0 ? names : present) {
-    if (present.includes(folder)) {
+  for (const entry of names.length > 0 ? names : present) {
+    if (present.includes(entry)) {
       cpSync(
-        join(source, 'environments', folder),
-        join(destination, 'environments', folder),
+        join(source, 'environments', entry),
+        join(destination, 'environments', entry),
         { recursive: true }
       )
     }

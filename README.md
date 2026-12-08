@@ -256,19 +256,24 @@ that started v2 (`75aeb13`), and the App's release created `v2.0.0` and moved `v
 (its pin commands need the commands of the version called, which `75aeb13` lacks); the one reference in
 `release-merge.yml` still names `75aeb13` until a follow-up change returns it.
 
-**Pins a release writes** (`requestedBy` `app:ai-platform-orchestrator`, always schema 2, each serialised by the
-`canonical-json.js` of an ai-platform-infra release, the bytes `submit` validates):
+**Pins a release writes** (`requestedBy` `app:ai-platform-orchestrator`, each serialised by the `canonical-json.js` of
+an ai-platform-infra release, the bytes `submit` validates). A pin is only written where the checks that will judge it
+accept it: schema 2 needs the pin schema of the release the environment runs now, and of the release the pin names, to
+accept schema 2 (infra v0.16.0 and later).
 
 - **An infra release** (`submit-auto-pins`) pins every `autoPin` environment at the new release. Over a schema 2 pin it
   carries `settings` and `settingsSha` forward and names the current `settings` as `previousSettings`. Over a schema 1
   pin, or none, it names the newest published settings release of `ai-platform-environments` (by version; drafts and
-  pre-releases left out) and its tag's commit, with `previousSettings` null. With no settings release published it fails
-  naming `ai-platform-environments` and writes nothing, for any environment.
+  pre-releases left out) and its tag's commit, with `previousSettings` null. Where an environment runs a release before
+  schema 2, the pin stays schema 1 as before (the ledger allows schema 1 over schema 1), the job summary says so, and
+  the next release writes schema 2. With no settings release published it fails naming `ai-platform-environments` and
+  writes nothing, for any environment (it is only asked when some pin needs one).
 - **A settings release** (`submit-settings-pins`, `kind: environments`) pins every `autoPin` environment at its current
   release with the new tag and release-please's commit, `previousSettings` its current `settings` (null over schema 1).
   An environment with no pin is left (its first pin takes the newest settings), one at this release already is left (a
-  rerun writes nothing twice), and one whose pin names a commit SHA as its release is skipped with an error in the job
-  summary, because schema 2 needs a tag. The job's own token reads `ai-platform-environments`; an App token for
+  rerun writes nothing twice), and one whose pin names a commit SHA as its release, or runs a release before schema 2
+  (`submit` would refuse the pin), is skipped before any dispatch with an error in the job summary, because schema 2
+  needs a tag and a release that accepts it. The job's own token reads `ai-platform-environments`; an App token for
   `ai-platform-deployments` only (contents read, actions write) reads the pins and dispatches `submit`. The checks
   that serialise the pins are the newest ai-platform-infra release's (`latest-release`, exporting `AIP_INFRA_*`).
 - A merge to `main` of `ai-platform-environments` pins and applies nothing.

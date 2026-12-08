@@ -7,6 +7,7 @@ import {
   newestPublishedRelease,
   readBlob,
   readJson,
+  releaseAcceptsSchema,
   writeSummary
 } from './github.js'
 import { OutcomeError, pinPath } from './gitops.js'
@@ -306,11 +307,11 @@ function dispatchPin(github, owner, { pin, base, canonicalJson }) {
 async function submitAll(github, owner, canonicalJson, pins) {
   const lines = []
 
-  for (const { pin, base } of pins) {
+  for (const { pin, base, note = '' } of pins) {
     const url = await dispatchPin(github, owner, { pin, base, canonicalJson })
 
     lines.push(
-      `- \`${pin.environment}\` (\`${pin.operationId}\`): ${url ?? 'started'}`
+      `- \`${pin.environment}\` (\`${pin.operationId}\`): ${url ?? 'started'}${note}`
     )
   }
 
@@ -321,23 +322,45 @@ function operationIdOf(prefix, environment, tag, runId) {
   return `${prefix}-${environment}-${tag.replaceAll('.', '-')}-${runId}`
 }
 
+// Whether an infra release has a pin schema that accepts schema 2, which the
+// checks run at that release (the pin in force, and the release a pin names)
+// need to accept a schema 2 pin. Asked once for each release.
+function schema2Check(github, owner) {
+  const asked = new Map()
+
+  return (release) => {
+    if (!asked.has(release)) {
+      asked.set(release, releaseAcceptsSchema(github, owner, release, 2))
+    }
+
+    return asked.get(release)
+  }
+}
+
 /**
- * submit-auto-pins: after an ai-platform-infra release, submits a schema 2
- * pin of the new release for every registry entry with autoPin, through the
- * deployments repository's submit workflow (D9, D22). Over a schema 2 pin it
- * carries `settings` and `settingsSha` forward and names the current
- * `settings` as `previousSettings`; over a schema 1 pin, or none, it names the
- * newest published settings release (by version) and its tag's commit, with
- * `previousSettings` null. With no settings release published it fails naming
- * ai-platform-environments and writes nothing, for any environment.
+ * submit-auto-pins: after an ai-platform-infra release, submits a pin of the
+ * new release for every registry entry with autoPin, through the deployments
+ * repository's submit workflow (D9, D22). It writes schema 2 wherever the
+ * checks that will judge the pin accept it, and schema 1 as before where they
+ * would refuse it: the pin is checked by the release the environment runs now
+ * and names the release being made, so schema 2 needs both to have a pin
+ * schema that accepts it. The environment moves to schema 2 at the next
+ * release, which the job summary says.
+ *
+ * A schema 2 pin carries `settings` and `settingsSha` forward from a schema 2
+ * pin and names the current `settings` as `previousSettings`; over a schema 1
+ * pin, or none, it names the newest published settings release (by version)
+ * and its tag's commit, with `previousSettings` null. With no settings
+ * release published it fails naming ai-platform-environments and writes
+ * nothing, for any environment (not asked when no pin needs one).
  *
  * Inputs: AIP_TAG, AIP_SHA, AIP_APP_SLUG (the pins are requested by
  * app:{slug}), AIP_CANONICAL_MODULE (path of canonical-json.js in the
  * release checkout).
  *
  * @param {object} input - Command context from main.js; `github` reads
- *   ai-platform-environments and ai-platform-deployments and dispatches in
- *   the latter.
+ *   ai-platform-environments, ai-platform-infra and ai-platform-deployments
+ *   and dispatches in the latter.
  * @returns {Promise<{submitted: string[]}>} The environments pinned.
  */
 async function submitAutoPins({ github, context, core, env }) {
@@ -345,32 +368,57 @@ async function submitAutoPins({ github, context, core, env }) {
   const { owner } = context.repo
   const requestedBy = `app:${env.AIP_APP_SLUG}`
   const canonicalJson = await canonicalJsonOf(env)
+  const accepts = schema2Check(github, owner)
   const currents = await autoPinCurrents(
     { environments: github, deployments: github },
     owner
   )
-  const newest = currents.some(({ pin }) => pin?.schemaVersion !== 2)
+  const plans = []
+
+  for (const { environment, pin: previous, base } of currents) {
+    const carried = previous?.schemaVersion === 2
+    let held = null
+
+    if (!carried && !(await accepts(tag))) {
+      held = `${tag} has no pin schema that accepts schema 2`
+    } else if (!carried && previous && !(await accepts(previous.release))) {
+      held = `its pin runs ${previous.release}, whose checks refuse schema 2`
+    }
+
+    plans.push({ environment, previous, base, carried, held })
+  }
+
+  const newest = plans.some(({ carried, held }) => !carried && !held)
     ? await newestSettings(github, owner)
     : null
-  const pins = currents.map(({ environment, pin: previous, base }) => {
-    const carried = previous?.schemaVersion === 2
+  const pins = plans.map(({ environment, previous, base, carried, held }) => {
+    const schema2 = carried || !held
+    const pin = {
+      schemaVersion: schema2 ? 2 : 1,
+      environment,
+      release: tag,
+      sha,
+      previousRelease: previous?.release ?? null,
+      requestedBy,
+      // One operation per environment.
+      operationId: operationIdOf('rel', environment, tag, context.runId),
+      requestedAt: new Date().toISOString()
+    }
+
+    if (schema2) {
+      Object.assign(pin, {
+        previousSettings: carried ? previous.settings : null,
+        settings: carried ? previous.settings : newest.tag,
+        settingsSha: carried ? previous.settingsSha : newest.sha
+      })
+    }
 
     return {
       base,
-      pin: {
-        schemaVersion: 2,
-        environment,
-        release: tag,
-        sha,
-        previousRelease: previous?.release ?? null,
-        previousSettings: carried ? previous.settings : null,
-        settings: carried ? previous.settings : newest.tag,
-        settingsSha: carried ? previous.settingsSha : newest.sha,
-        requestedBy,
-        // One operation per environment.
-        operationId: operationIdOf('rel', environment, tag, context.runId),
-        requestedAt: new Date().toISOString()
-      }
+      pin,
+      note: held
+        ? `; schema 1, as before: ${held}, and the next release writes schema 2`
+        : ''
     }
   })
   const lines = await submitAll(github, owner, canonicalJson, pins)
@@ -408,8 +456,10 @@ async function newestSettings(github, owner) {
  * current `settings` (null over schema 1). An environment with no pin has no
  * release to keep: its first pin takes the newest settings. One whose pin
  * names a commit SHA as its release is skipped with an error in the summary
- * (schema 2 needs a tag), and one already at this release is left, so a rerun
- * writes nothing twice.
+ * (schema 2 needs a tag), as is one pinned to a schema 1 pin at an infra release
+ * with no pin schema that accepts schema 2, because `submit` would refuse it
+ * (the checks in force are that release's); neither is dispatched. One already
+ * at this release is left, so a rerun writes nothing twice.
  *
  * Inputs: AIP_TAG, AIP_SHA (the settings release), AIP_APP_SLUG,
  * AIP_CANONICAL_MODULE (as submit-auto-pins).
@@ -437,6 +487,14 @@ async function submitSettingsPins({ github, app, context, core, env }) {
   )
   const pins = []
   const notes = []
+  const accepts = schema2Check(github, owner)
+
+  function skip(environment, reason) {
+    const message = `\`${environment}\`: error, skipped: ${reason}`
+
+    core.error(message)
+    notes.push(`- ${message}`)
+  }
 
   for (const { environment, pin: previous, base } of currents) {
     if (!previous) {
@@ -444,12 +502,21 @@ async function submitSettingsPins({ github, app, context, core, env }) {
         `- \`${environment}\`: no pin yet; its first pin takes the newest settings`
       )
     } else if (!RELEASE_TAG.test(previous.release)) {
-      const message = `\`${environment}\`: error, skipped: its pin names a commit SHA as its release, and a settings pin needs a release tag`
-
-      core.error(message)
-      notes.push(`- ${message}`)
+      skip(
+        environment,
+        'its pin names a commit SHA as its release, and a settings pin needs a release tag'
+      )
     } else if (previous.settings === tag && previous.settingsSha === sha) {
       notes.push(`- \`${environment}\`: already at ${tag}`)
+    } else if (
+      previous.schemaVersion !== 2 &&
+      !(await accepts(previous.release))
+    ) {
+      // `submit` would refuse it: the checks in force are this release's.
+      skip(
+        environment,
+        `its pin runs ${previous.release}, which has no pin schema that accepts schema 2; move it to a release that does first`
+      )
     } else {
       pins.push({
         base,

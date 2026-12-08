@@ -355,6 +355,22 @@ function submissions(times = 1) {
   return inputs
 }
 
+// The pin schema of an infra release, as the checks of that release read it:
+// `rule` is its schemaVersion rule, or null for a release with no pin schema.
+function releaseSchema(tag, rule = { enum: [1, 2] }) {
+  return nock(API)
+    .get(`${INFRA}/contents/schemas%2Fpin.schema.json`)
+    .query({ ref: tag })
+    .reply(
+      rule === null ? 404 : 200,
+      rule === null
+        ? { message: 'Not Found' }
+        : fileContent({ properties: { schemaVersion: rule } })
+    )
+}
+
+const BEFORE_SCHEMA_2 = { enum: [1] }
+
 describe('submitAutoPins', () => {
   function input() {
     return commandInput(
@@ -383,6 +399,10 @@ describe('submitAutoPins', () => {
     ])
     currentPin('infradev', pin())
     currentPin('sandbox', null)
+    // The release being made and the release the pin in force runs are asked
+    // once each, whatever the number of environments.
+    releaseSchema('v0.5.0')
+    releaseSchema('v0.4.0')
     // One lookup serves both environments.
     publishedSettings()
     const submitted = submissions(2)
@@ -475,6 +495,7 @@ describe('submitAutoPins', () => {
   test('leaves out drafts and pre-releases of ai-platform-environments when it names the newest settings', async () => {
     registryOf([registryEntry()])
     currentPin('infradev', null)
+    releaseSchema('v0.5.0')
     nock(API)
       .get(`${ENVIRONMENTS}/releases`)
       .query({ per_page: '100' })
@@ -501,6 +522,8 @@ describe('submitAutoPins', () => {
     registryOf([registryEntry(), registryEntry({ name: 'sandbox' })])
     currentPin('infradev', pinSchema2())
     currentPin('sandbox', pin())
+    releaseSchema('v0.5.0')
+    releaseSchema('v0.4.0')
     publishedSettings([])
     const submitted = submissions()
 
@@ -513,6 +536,69 @@ describe('submitAutoPins', () => {
     expect(submitted).toEqual([])
   })
 
+  test('writes a schema 1 pin, as before, where the checks in force would refuse schema 2: the pin runs a release before it, and says so', async () => {
+    registryOf([registryEntry()])
+    currentPin('infradev', pin({ release: 'v0.15.4' }))
+    releaseSchema('v0.5.0')
+    releaseSchema('v0.15.4', BEFORE_SCHEMA_2)
+    // No lookup of settings releases: nock refuses one.
+    const submitted = submissions()
+
+    await expect(submitAutoPins(input())).resolves.toEqual({
+      submitted: ['infradev']
+    })
+
+    const document = JSON.parse(submitted[0].document)
+    expect(document).toMatchObject({
+      schemaVersion: 1,
+      release: 'v0.5.0',
+      previousRelease: 'v0.15.4'
+    })
+    for (const field of ['settings', 'settingsSha', 'previousSettings']) {
+      expect(document).not.toHaveProperty(field)
+    }
+    expect(jobSummary()).toContain('schema 1')
+    expect(jobSummary()).toContain('v0.15.4')
+  })
+
+  test.each([
+    ['a release with no pin schema at all', null],
+    ['a pin schema that accepts only schema 1', BEFORE_SCHEMA_2]
+  ])('writes schema 1 when the release being made has %s', async (_, rule) => {
+    registryOf([registryEntry()])
+    currentPin('infradev', null)
+    releaseSchema('v0.5.0', rule)
+    const submitted = submissions()
+
+    await submitAutoPins(input())
+
+    expect(JSON.parse(submitted[0].document)).toMatchObject({
+      schemaVersion: 1,
+      previousRelease: null
+    })
+  })
+
+  test('moves each environment on its own: one pinned before schema 2 stays at schema 1, another takes schema 2 at the newest settings', async () => {
+    registryOf([registryEntry(), registryEntry({ name: 'sandbox' })])
+    currentPin('infradev', pin({ release: 'v0.15.4' }))
+    currentPin('sandbox', pin({ release: 'v0.16.0' }))
+    releaseSchema('v0.5.0')
+    releaseSchema('v0.15.4', BEFORE_SCHEMA_2)
+    releaseSchema('v0.16.0')
+    publishedSettings()
+    const submitted = submissions(2)
+
+    await submitAutoPins(input())
+
+    const [infradev, sandbox] = submitted.map((s) => JSON.parse(s.document))
+    expect(infradev.schemaVersion).toBe(1)
+    expect(sandbox).toMatchObject({
+      schemaVersion: 2,
+      settings: SETTINGS_TAG,
+      previousSettings: null
+    })
+  })
+
   test('says so when no environment has autoPin', async () => {
     registryOf([registryEntry({ autoPin: false })])
 
@@ -523,6 +609,7 @@ describe('submitAutoPins', () => {
   test('records a dispatch GitHub did not name a run for as started', async () => {
     registryOf([registryEntry()])
     currentPin('infradev', null)
+    releaseSchema('v0.5.0')
     publishedSettings()
     nock(API)
       .post(`${DEPLOYMENTS}/actions/workflows/submit.yml/dispatches`)
@@ -576,6 +663,7 @@ describe('submitSettingsPins', () => {
       })
     )
     currentPin('sandbox', pin({ release: 'v0.15.0' }))
+    releaseSchema('v0.15.0')
     const submitted = submissions(2)
 
     await expect(submitSettingsPins(input())).resolves.toEqual({
@@ -615,6 +703,7 @@ describe('submitSettingsPins', () => {
   test('over a schema 1 pin the previous settings are null, and the release stays the pin release', async () => {
     registryOf([registryEntry()])
     currentPin('infradev', pin({ release: 'v0.15.0' }))
+    releaseSchema('v0.15.0')
     const submitted = submissions()
 
     await submitSettingsPins(input())
@@ -633,6 +722,7 @@ describe('submitSettingsPins', () => {
     registryOf([registryEntry(), registryEntry({ name: 'sandbox' })])
     currentPin('infradev', pin({ release: INFRA_SHA }))
     currentPin('sandbox', pin({ release: 'v0.15.0' }))
+    releaseSchema('v0.15.0')
     const submitted = submissions()
 
     await expect(submitSettingsPins(input())).resolves.toEqual({
@@ -644,6 +734,44 @@ describe('submitSettingsPins', () => {
     expect(jobSummary()).toContain(
       '`infradev`: error, skipped: its pin names a commit SHA as its release'
     )
+  })
+
+  test.each([
+    ['a pin schema that accepts only schema 1', BEFORE_SCHEMA_2],
+    ['no pin schema at all', null]
+  ])(
+    'skips, before any dispatch and with an error in the job summary, an environment pinned to a release with %s, and pins the others',
+    async (_, rule) => {
+      registryOf([registryEntry(), registryEntry({ name: 'sandbox' })])
+      currentPin('infradev', pin({ release: 'v0.15.4' }))
+      currentPin('sandbox', pin({ release: 'v0.16.0' }))
+      releaseSchema('v0.15.4', rule)
+      releaseSchema('v0.16.0')
+      const submitted = submissions()
+
+      await expect(submitSettingsPins(input())).resolves.toEqual({
+        submitted: ['sandbox']
+      })
+
+      expect(submitted).toHaveLength(1)
+      expect(submitted[0].environment).toBe('sandbox')
+      expect(jobSummary()).toContain(
+        '`infradev`: error, skipped: its pin runs v0.15.4, which has no pin schema that accepts schema 2; move it to a release that does first'
+      )
+    }
+  )
+
+  test('asks once about a release that two environments run', async () => {
+    registryOf([registryEntry(), registryEntry({ name: 'sandbox' })])
+    currentPin('infradev', pin({ release: 'v0.16.0' }))
+    currentPin('sandbox', pin({ release: 'v0.16.0' }))
+    // One answer only: nock refuses a second request.
+    releaseSchema('v0.16.0')
+    submissions(2)
+
+    await expect(submitSettingsPins(input())).resolves.toEqual({
+      submitted: ['infradev', 'sandbox']
+    })
   })
 
   test('says an environment with no pin has none to move: its first pin takes the newest settings', async () => {
@@ -689,6 +817,7 @@ describe('submitSettingsPins', () => {
       .get(`${DEPLOYMENTS}/contents/environments%2Finfradev%2Fplatform.json`)
       .query({ ref: 'main' })
       .reply(200, fileContent(pin({ release: 'v0.15.0' }), PIN_BLOB))
+    releaseSchema('v0.15.0')
     const dispatched = nock(API, asApp)
       .post(`${DEPLOYMENTS}/actions/workflows/submit.yml/dispatches`)
       .reply(200, dispatchedRun(501, 'ai-platform-deployments'))

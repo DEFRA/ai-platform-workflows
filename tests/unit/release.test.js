@@ -459,7 +459,9 @@ describe('submitAutoPins', () => {
         previousSettings: null
       })
     )
-    // No lookup of ai-platform-environments releases: nock refuses one.
+    // The release being made is asked about even over a schema 2 pin; no
+    // lookup of ai-platform-environments releases: nock refuses one.
+    releaseSchema('v0.5.0')
     const submitted = submissions()
 
     await submitAutoPins(input())
@@ -474,6 +476,44 @@ describe('submitAutoPins', () => {
     })
   })
 
+  test.each([
+    ['a pin schema that accepts only schema 1', BEFORE_SCHEMA_2],
+    ['no pin schema at all', null]
+  ])(
+    'skips, before any dispatch and with an error in the job summary, a schema 2 pin when the release being made has %s: schema 1 over schema 2 is refused by the ledger, so it is never written',
+    async (_, rule) => {
+      registryOf([registryEntry(), registryEntry({ name: 'sandbox' })])
+      currentPin('infradev', pinSchema2())
+      currentPin('sandbox', pin({ release: 'v0.4.0' }))
+      releaseSchema('v0.5.0', rule)
+      const submitted = submissions()
+
+      await expect(submitAutoPins(input())).resolves.toEqual({
+        submitted: ['sandbox']
+      })
+
+      // The environment still at schema 1 gets schema 1, as before.
+      expect(submitted).toHaveLength(1)
+      expect(JSON.parse(submitted[0].document)).toMatchObject({
+        environment: 'sandbox',
+        schemaVersion: 1
+      })
+      expect(jobSummary()).toContain(
+        '`infradev`: error, skipped: its pin is schema 2 and v0.5.0 has no pin schema that accepts schema 2'
+      )
+    }
+  )
+
+  test('reports a run where every pin was skipped as skipped, not as having no autoPin environment', async () => {
+    registryOf([registryEntry()])
+    currentPin('infradev', pinSchema2())
+    releaseSchema('v0.5.0', BEFORE_SCHEMA_2)
+
+    await expect(submitAutoPins(input())).resolves.toEqual({ submitted: [] })
+    expect(jobSummary()).toContain('`infradev`: error, skipped')
+    expect(jobSummary()).not.toContain('No environment has autoPin.')
+  })
+
   test('writes the pin it read as the base, so a settings release pin that lands first makes submit refuse it as stale-revision, never overwrite the settings', async () => {
     registryOf([registryEntry()])
     currentPin(
@@ -481,6 +521,7 @@ describe('submitAutoPins', () => {
       pinSchema2({ settings: OTHER_SETTINGS_TAG }),
       PIN_BLOB
     )
+    releaseSchema('v0.5.0')
     const submitted = submissions()
 
     await submitAutoPins(input())

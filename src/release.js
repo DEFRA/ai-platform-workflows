@@ -348,7 +348,10 @@ function schema2Check(github, owner) {
  * release, which the job summary says.
  *
  * A schema 2 pin carries `settings` and `settingsSha` forward from a schema 2
- * pin and names the current `settings` as `previousSettings`; over a schema 1
+ * pin and names the current `settings` as `previousSettings`; but a schema 2
+ * pin whose new release has no pin schema that accepts schema 2 (a rerun of an
+ * older release after the move) is skipped with an error in the summary, never
+ * downgraded, because the ledger refuses schema 1 over schema 2. Over a schema 1
  * pin, or none, it names the newest published settings release (by version)
  * and its tag's commit, with `previousSettings` null. With no settings
  * release published it fails naming ai-platform-environments and writes
@@ -374,12 +377,24 @@ async function submitAutoPins({ github, context, core, env }) {
     owner
   )
   const plans = []
+  const notes = []
 
   for (const { environment, pin: previous, base } of currents) {
     const carried = previous?.schemaVersion === 2
+    const targetAccepts = await accepts(tag)
     let held = null
 
-    if (!carried && !(await accepts(tag))) {
+    if (carried && !targetAccepts) {
+      // Schema 1 over schema 2 is refused by the ledger, so there is nothing
+      // to write: a rerun of an older release after the move to schema 2.
+      const message = `\`${environment}\`: error, skipped: its pin is schema 2 and ${tag} has no pin schema that accepts schema 2`
+
+      core.error(message)
+      notes.push(`- ${message}`)
+      continue
+    }
+
+    if (!carried && !targetAccepts) {
       held = `${tag} has no pin schema that accepts schema 2`
     } else if (!carried && previous && !(await accepts(previous.release))) {
       held = `its pin runs ${previous.release}, whose checks refuse schema 2`
@@ -421,12 +436,15 @@ async function submitAutoPins({ github, context, core, env }) {
         : ''
     }
   })
-  const lines = await submitAll(github, owner, canonicalJson, pins)
+  const lines = [
+    ...(await submitAll(github, owner, canonicalJson, pins)),
+    ...notes
+  ]
 
   await writeSummary(
     core,
     `Pins of ${tag} submitted`,
-    lines.length > 0 ? lines : ['No environment has autoPin.']
+    currents.length > 0 ? lines : ['No environment has autoPin.']
   )
 
   return { submitted: pins.map(({ pin }) => pin.environment) }

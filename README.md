@@ -20,9 +20,9 @@ the merge loop and `prune-op-branches.yml` are gone, and callers move to `@v2`.
 | `apply-state.yml`            | tenants (`state: tenants`)                                       | push to `main`, `workflow_dispatch`     | Tenants apply once the platform apply covers the pin (R5), with the safeguards, a run report and events; purges the Entra registrations it removed                                                                                             |
 | `apply-state.yml`            | tenants, deployments                                             | nightly `schedule`, `workflow_dispatch` | `reconcile-all.yml`: the same with `all: true`, which applies every environment from `main`                                                                                                                                                    |
 | `pause.yml`                  | tenants, deployments                                             | `workflow_dispatch` (`pause.yml`)       | Admins only: reads `AIP_PAUSED` in `{env}` and publishes `paused` or `resumed`; writes nothing                                                                                                                                                 |
-| `validate-environments.yml`  | environments                                                     | `pull_request`, push to `main`          | Required check `validate-environments / validate`; dispatches the platform apply after a merge                                                                                                                                                 |
+| `validate-environments.yml`  | environments                                                     | `pull_request`                          | Required check `validate-environments / validate`; each environment checked by the infra release its own pin names (no pin: the latest); a merge runs nothing                                                                                  |
 | `infra-checks.yml`           | infra                                                            | `pull_request`                          | Required checks `infra-checks / validate`, `lint`, `schemas`, `catalogue`, `security` (checkov)                                                                                                                                                |
-| `release.yml`                | infra (`kind: infra`), environments (`kind: environments`), this | push to `main`                          | release-please; infra submits `autoPin` pins, each naming its base; this repository moves the major tag; environments makes the settings release (`vX.Y.Z`) and pins nothing yet                                                               |
+| `release.yml`                | infra (`kind: infra`), environments (`kind: environments`), this | push to `main`                          | release-please; infra submits `autoPin` pins, each naming its base; this repository moves the major tag; environments makes the settings release (`vX.Y.Z`) and pins every `autoPin` environment at it                                         |
 | `release-merge.yml`          | infra, environments, this                                        | `workflow_run` of the PR checks         | The App merges the release-please PR once every check `main` requires has passed                                                                                                                                                               |
 | `workflow-checks.yml`        | this repository                                                  | `pull_request`                          | `actionlint` and shellcheck, unit and script tests, lint and audit                                                                                                                                                                             |
 
@@ -249,10 +249,38 @@ failed after release-please made the release finds that release and finishes the
 Only the release App may push to `release-please--branches--main`, and the release merge checks that the App
 opened the pull request and wrote every commit on it.
 
-The release workflows use this repository's own actions through `@v2`. The `aip-release-tags` ruleset lets only the
-release App create `v*` tags, so nobody can create the first `v2` by hand. The release that makes `v2.0.0` therefore
-pins the four references in `release.yml` and `release-merge.yml` to the commit that started v2 (`75aeb13`), and the
-App's release creates `v2.0.0` and moves `v2`. A follow-up change returns the references to `@v2`.
+The release workflows use this repository's own actions through `@v2`, so a release runs the commands of the version
+that made it. The `aip-release-tags` ruleset lets only the release App create `v*` tags, so nobody could create the first
+`v2` by hand: the release that made `v2.0.0` pinned the references in `release.yml` and `release-merge.yml` to the commit
+that started v2 (`75aeb13`), and the App's release created `v2.0.0` and moved `v2`. `release.yml` is back on `@v2`
+(its pin commands need the commands of the version called, which `75aeb13` lacks); the one reference in
+`release-merge.yml` still names `75aeb13` until a follow-up change returns it.
+
+**Pins a release writes** (`requestedBy` `app:ai-platform-orchestrator`, each serialised by the `canonical-json.js` of
+an ai-platform-infra release, the bytes `submit` validates). A pin is only written where the checks that will judge it
+accept it: schema 2 needs the pin schema of the release the environment runs now, and of the release the pin names, to
+accept schema 2 (infra v0.16.0 and later).
+
+- **An infra release** (`submit-auto-pins`) pins every `autoPin` environment at the new release. Over a schema 2 pin it
+  carries `settings` and `settingsSha` forward and names the current `settings` as `previousSettings`. Over a schema 1
+  pin, or none, it names the newest published settings release of `ai-platform-environments` (by version; drafts and
+  pre-releases left out) and its tag's commit, with `previousSettings` null. Where an environment runs a release before
+  schema 2, the pin stays schema 1 as before (the ledger allows schema 1 over schema 1), the job summary says so, and
+  the next release writes schema 2. With no settings release published it fails naming `ai-platform-environments` and
+  writes nothing, for any environment (it is only asked when some pin needs one).
+- **A settings release** (`submit-settings-pins`, `kind: environments`) pins every `autoPin` environment at its current
+  release with the new tag and release-please's commit, `previousSettings` its current `settings` (null over schema 1).
+  An environment with no pin is left (its first pin takes the newest settings), one at this release already is left (a
+  rerun writes nothing twice), and one whose pin names a commit SHA as its release, or runs a release before schema 2
+  (`submit` would refuse the pin), is skipped before any dispatch with an error in the job summary, because schema 2
+  needs a tag and a release that accepts it. The job's own token reads `ai-platform-environments`; an App token for
+  `ai-platform-deployments` only (contents read, actions write) reads the pins and dispatches `submit`. The checks
+  that serialise the pins are the newest ai-platform-infra release's (`latest-release`, exporting `AIP_INFRA_*`).
+- A merge to `main` of `ai-platform-environments` pins and applies nothing.
+
+Each pin names the pin file it was built from (`expected_base`), so a pin written meanwhile makes `submit` refuse it as
+`stale-revision` instead of being overwritten with settings or a release read earlier; nothing retries it, the next
+release or a portal deploy writes the pin again.
 
 `v1` is untouched and stays for callers that have not moved.
 

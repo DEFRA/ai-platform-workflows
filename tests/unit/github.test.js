@@ -12,6 +12,7 @@ import {
   includesCommit,
   isOnMain,
   lastApplied,
+  newestPublishedRelease,
   readFile,
   readJson,
   readEnvironmentsConfig,
@@ -29,7 +30,8 @@ import {
   dispatchedRun,
   fileContent,
   folderContent,
-  gitRef
+  gitRef,
+  release
 } from '../fixtures/github-api.js'
 import { API, createOctokit, OWNER } from '../helpers/github.js'
 
@@ -356,6 +358,91 @@ describe('findTagCommit', () => {
     await expect(findTagCommit(createOctokit(), tag)).rejects.toMatchObject({
       status: 502
     })
+  })
+})
+
+describe('newestPublishedRelease', () => {
+  const repository = { owner: OWNER, repo: 'ai-platform-environments' }
+
+  function releases(...items) {
+    return nock(API)
+      .get(`${ENVIRONMENTS}/releases`)
+      .query({ per_page: '100' })
+      .reply(200, items)
+  }
+
+  test('is the tag with the highest version and the commit it points to, not the newest by date or name', async () => {
+    releases(
+      release('v0.9.0'),
+      release('v0.10.0'),
+      release('v0.2.0'),
+      release('v1.0.0-rc.1')
+    )
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.10.0`)
+      .reply(200, gitRef('c'.repeat(40)))
+
+    await expect(
+      newestPublishedRelease(createOctokit(), repository)
+    ).resolves.toEqual({ tag: 'v0.10.0', sha: 'c'.repeat(40) })
+  })
+
+  test('leaves out drafts, pre-releases and tags that are not vX.Y.Z', async () => {
+    releases(
+      { ...release('v0.9.0'), draft: true },
+      { ...release('v0.8.0'), prerelease: true },
+      release('latest'),
+      release('v0.3.0')
+    )
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.3.0`)
+      .reply(200, gitRef('d'.repeat(40), 'tag'))
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/tags/${'d'.repeat(40)}`)
+      .reply(200, annotatedTag('c'.repeat(40)))
+
+    await expect(
+      newestPublishedRelease(createOctokit(), repository)
+    ).resolves.toEqual({ tag: 'v0.3.0', sha: 'c'.repeat(40) })
+  })
+
+  test('reads every page of releases', async () => {
+    nock(API)
+      .get(`${ENVIRONMENTS}/releases`)
+      .query({ per_page: '100' })
+      .reply(200, [release('v0.1.0')], {
+        link: `<${API}${ENVIRONMENTS}/releases?per_page=100&page=2>; rel="next"`
+      })
+    nock(API)
+      .get(`${ENVIRONMENTS}/releases`)
+      .query({ per_page: '100', page: '2' })
+      .reply(200, [release('v0.2.0')])
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(200, gitRef('c'.repeat(40)))
+
+    await expect(
+      newestPublishedRelease(createOctokit(), repository)
+    ).resolves.toMatchObject({ tag: 'v0.2.0' })
+  })
+
+  test('is null when nothing is published', async () => {
+    releases({ ...release('v0.1.0'), draft: true })
+
+    await expect(
+      newestPublishedRelease(createOctokit(), repository)
+    ).resolves.toBeNull()
+  })
+
+  test('raises a release whose tag has no ref, never naming another release in its place', async () => {
+    releases(release('v0.2.0'), release('v0.1.0'))
+    nock(API)
+      .get(`${ENVIRONMENTS}/git/ref/tags%2Fv0.2.0`)
+      .reply(404, { message: 'Not Found' })
+
+    await expect(
+      newestPublishedRelease(createOctokit(), repository)
+    ).rejects.toMatchObject({ status: 404 })
   })
 })
 

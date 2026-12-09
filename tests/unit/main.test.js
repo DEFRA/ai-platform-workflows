@@ -32,20 +32,22 @@ describe('run', () => {
       'admin-check',
       'build-event',
       'dispatch-apply',
-      'dispatch-changed-environments',
       'end-held',
       'held',
       'latest-release',
       'merge-release',
       'move-major-tag',
       'pause-gate',
+      'plan-environments-validation',
       'preflight',
       'prepare-submit',
       'prepare-validation',
       'resolve-apply',
       'resolve-release',
+      'stage-environments',
       'submit',
-      'submit-auto-pins'
+      'submit-auto-pins',
+      'submit-settings-pins'
     ])
   })
 

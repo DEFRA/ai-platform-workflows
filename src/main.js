@@ -1,6 +1,10 @@
 import { adminCheck } from './admin.js'
 import { dispatchApply, preflight, resolveApply } from './apply.js'
-import { dispatchChangedEnvironments, latestRelease } from './environments.js'
+import {
+  latestRelease,
+  planEnvironmentsValidation,
+  stageEnvironments
+} from './environments.js'
 import { buildEvent } from './events.js'
 import { withApiVersion, writeSummary } from './github.js'
 import { OutcomeError } from './gitops.js'
@@ -8,7 +12,8 @@ import {
   mergeRelease,
   moveMajorTag,
   resolveRelease,
-  submitAutoPins
+  submitAutoPins,
+  submitSettingsPins
 } from './release.js'
 import { held, endHeld, pauseGate } from './pause.js'
 import { prepareSubmit, submit } from './submit.js'
@@ -18,20 +23,22 @@ const COMMANDS = {
   'admin-check': adminCheck,
   'build-event': buildEvent,
   'dispatch-apply': dispatchApply,
-  'dispatch-changed-environments': dispatchChangedEnvironments,
   'end-held': endHeld,
   held,
   'latest-release': latestRelease,
   'merge-release': mergeRelease,
   'move-major-tag': moveMajorTag,
   'pause-gate': pauseGate,
+  'plan-environments-validation': planEnvironmentsValidation,
   preflight,
   'prepare-submit': prepareSubmit,
   'prepare-validation': prepareValidation,
   'resolve-apply': resolveApply,
   'resolve-release': resolveRelease,
+  'stage-environments': stageEnvironments,
   submit,
-  'submit-auto-pins': submitAutoPins
+  'submit-auto-pins': submitAutoPins,
+  'submit-settings-pins': submitSettingsPins
 }
 
 /**

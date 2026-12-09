@@ -27,6 +27,7 @@ export default defineConfig({
         // The modules the B28 v2 work added or changed (plan section 8).
         'src/admin.js': floor,
         'src/apply.js': floor,
+        'src/environments.js': floor,
         'src/events.js': floor,
         'src/github.js': floor,
         'src/main.js': floor,

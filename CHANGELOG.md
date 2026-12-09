@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.4.0](https://github.com/DEFRA/ai-platform-workflows/compare/v2.3.0...v2.4.0) (2026-12-09)
+
+
+### Features
+
+* pin settings releases and write schema 2 auto pins (T30, T31, T13) ([#47](https://github.com/DEFRA/ai-platform-workflows/issues/47)) ([7cf8180](https://github.com/DEFRA/ai-platform-workflows/commit/7cf818093a765766a0c67e22cd473de2ec4c879c))
+
 ## [2.3.0](https://github.com/DEFRA/ai-platform-workflows/compare/v2.2.2...v2.3.0) (2026-12-07)
 
 

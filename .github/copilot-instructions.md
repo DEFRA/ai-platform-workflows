@@ -1,6 +1,6 @@
 # ai-platform-workflows
 
-Always follow the Defra standards and the skills in the [ai-platform-agents skills folder](https://github.com/DEFRA/ai-platform-agents/tree/main/.github/skills) (`aip-defra-standards`, `aip-build-gitops`, and the AICE JavaScript skills for the JavaScript modules). This file holds repo facts only; it adds no style, testing or review rules of its own. Where it conflicts with a Defra standard or those skills, the standard wins and the conflict is raised as a divergence to fix.
+Always follow the Defra standards and the skills in the [ai-platform-agents skills folder](https://github.com/DEFRA/ai-platform-agents/tree/main/.github/skills) (`aip-defra-standards`, `aip-build-gitops`, and the AICE JavaScript skills for the JavaScript modules). This file holds repo facts and repo-specific procedure; it adds no style, testing or review standards of its own, and any local requirement here is subordinate to them. Where it conflicts with a Defra standard or those skills, the standard wins and the conflict is raised as a divergence to fix.
 
 Reusable GitHub Actions workflows, composite actions, GitOps modules and scripts used by `ai-platform-infra`, `-environments`, `-tenants` and `-deployments`. Callers pin a major tag (`@v2`; `@v1` stays tagged), so every minor and patch release reaches all four repositories automatically; only a new major is a deliberate, reviewed move for them. Design: README and design B `#workflows`.
 

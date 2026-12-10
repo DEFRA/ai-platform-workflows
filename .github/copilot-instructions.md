@@ -1,5 +1,7 @@
 # ai-platform-workflows
 
+Always follow the Defra standards and the skills in the [ai-platform-agents skills folder](https://github.com/DEFRA/ai-platform-agents/tree/main/.github/skills) (`aip-defra-standards`, `aip-build-gitops`, and the AICE JavaScript skills for the JavaScript modules). This file holds repo facts only; it adds no style, testing or review rules of its own. Where it conflicts with a Defra standard or those skills, the standard wins and the conflict is raised as a divergence to fix.
+
 Reusable GitHub Actions workflows, composite actions, GitOps modules and scripts used by `ai-platform-infra`, `-environments`, `-tenants` and `-deployments`. Callers pin a major tag (`@v2`; `@v1` stays tagged), so every minor and patch release reaches all four repositories automatically; only a new major is a deliberate, reviewed move for them. Design: README and design B `#workflows`.
 
 ## Review first
@@ -13,7 +15,7 @@ Reusable GitHub Actions workflows, composite actions, GitOps modules and scripts
 
 ## Conventions
 
-- JavaScript in `src/`: ES modules, named exports, JSDoc on exports, tests in `tests/` (`tests/unit/` for modules, `tests/integration/` for scripts; vitest only discovers `tests/**/*.test.js`). Scripts in `scripts/` are bash with `set -euo pipefail`, shellcheck clean, tested with fake `terraform` and `aip-checks`.
+- JavaScript in `src/` follows the AICE style and testing skills (vitest only discovers `tests/**/*.test.js`). Scripts in `scripts/` are bash with `set -euo pipefail`, shellcheck clean, tested with fake `terraform` and `aip-checks`.
 - Workflow inputs are the only interface between caller and workflow. Do not edit `.github/workflows/` through the release App.
 - Checks: `npm ci`, `npm run lint`, `npm test`, `actionlint`, `shellcheck scripts/*.sh scripts/setup/*.sh`. On Windows set `AIP_TEST_BASH` to Git Bash.
 - Repository rulesets live in `scripts/setup/`; change the JSON, not the settings by hand.
